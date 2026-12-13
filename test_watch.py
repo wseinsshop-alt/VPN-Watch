@@ -234,3 +234,77 @@ class TestMonitor(unittest.TestCase):
             self.assertNotIn(IP, menu["text"])
             json.dumps(menu)
         self.assertEqual(w.setting(self.db, "period"), 10)
+
+    def test_address_forms(self):
+        for value in (IP, IP + ":443", IP + " 443"):
+            self.assertEqual(w.endpoint(value), (IP, 443))
+        self.assertEqual(
+            w.endpoint("[2606:4700:4700::1111]:8443"), ("2606:4700:4700::1111", 8443)
+        )
+
+    def test_first_result_once(self):
+        sid = w.add(self.db, "More", "8.8.4.4", 443, notify=True)
+        for ts in (START, START + 300):
+            w.record(self.db, sid, ts, GOOD)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_rename_keeps_history_and_escapes_title(self):
+        self.record(GOOD)
+        self.bot.action("rename:1", int(time.time()))
+        self.bot.handle(
+            {
+                "message": {
+                    "chat": {"type": "private", "id": 55},
+                    "from": {"id": 55},
+                    "text": "<my server>",
+                }
+            }
+        )
+        self.bot.action("view:1", START)
+        self.assertIn("&lt;my server&gt;", self.tg.call_args.kwargs["text"])
+        self.assertEqual(w.latest(self.db, w.current(self.db, 1)), GOOD)
+
+    def test_owner_walkthrough_and_duplicate_confirmation(self):
+        def message(value):
+            self.bot.handle(
+                {
+                    "message": {
+                        "from": {"id": 55},
+                        "chat": {"type": "private", "id": 55},
+                        "text": value,
+                    }
+                }
+            )
+
+        def tap(action):
+            self.bot.handle(
+                {
+                    "callback_query": {
+                        "from": {"id": 55},
+                        "id": "a",
+                        "message": {
+                            "message_id": 25,
+                            "chat": {"type": "private", "id": 55},
+                        },
+                        "data": action,
+                    }
+                }
+            )
+
+        message("/start")
+        tap("add")
+        message("Amsterdam")
+        message("8.8.4.4:8443")
+        confirmation = self.tg.call_args.kwargs
+        self.assertIn("8443", confirmation["text"])
+        confirm = confirmation["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        tap(confirm)
+        tap(confirm)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM servers").fetchone()[0], 2
+        )
+        self.assertEqual(w.current(self.db, 2)["port"], 8443)
+        w.record(self.db, 2, START, BAD)
+        self.bot.deliver()
+        self.assertIn("Amsterdam", self.tg.call_args.kwargs["text"])
+        self.assertNotIn("8.8.4.4", self.tg.call_args.kwargs["text"])

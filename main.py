@@ -1,5 +1,6 @@
 """VPN-Watch • Telegram interface and scheduler. Python 3.10+."""
 
+import html
 import http.client
 import json
 import logging
@@ -58,12 +59,28 @@ class Telegram:
 
 
 def keyboard(rows):
-    return {
-        "inline_keyboard": [
-            [{"text": text, "callback_data": data} for text, data in row]
-            for row in rows
-        ]
+    colors = {
+        "add": "primary",
+        "now": "primary",
+        "accept": "success",
+        "delete": "danger",
     }
+
+    def button(text, data):
+        item = {"text": text, "callback_data": data}
+        style = colors.get(data.partition(":")[0])
+        if style:
+            item["style"] = style
+        return item
+
+    return {
+        "inline_keyboard": [[button(text, data) for text, data in row] for row in rows]
+    }
+
+
+def formatted(text):
+    title, _, rest = text.partition("\n")
+    return ("<b>" + html.escape(title) + "</b>\n" + html.escape(rest)).rstrip()
 
 
 HOME = [("‹ Обзор", "home")]
@@ -80,7 +97,8 @@ class Bot:
     def screen(self, text, rows):
         params = {
             "chat_id": self.owner,
-            "text": text,
+            "text": formatted(text),
+            "parse_mode": "HTML",
             "reply_markup": keyboard(rows),
             "link_preview_options": {"is_disabled": True},
         }
@@ -100,7 +118,12 @@ class Bot:
             "SELECT * FROM outbox ORDER BY id LIMIT 5"
         ).fetchall():
             try:
-                self.tg("sendMessage", chat_id=self.owner, text=alert["body"])
+                self.tg(
+                    "sendMessage",
+                    chat_id=self.owner,
+                    text=formatted(alert["body"]),
+                    parse_mode="HTML",
+                )
             except SERVICE_ERRORS:
                 LOG.warning(
                     "Не удалось отправить уведомление. Проверьте /start и OWNER_ID."
@@ -114,33 +137,44 @@ class Bot:
         period = w.setting(self.db, "period", 5)
         paused = w.setting(self.db, "pause")
         lines = [
-            "📡  VPN Watch",
-            f"TCP  ·  Россия / Германия / Нидерланды  ·  {period} мин.",
+            "📡  VPN WATCH    /    Обзор",
+            f"🇷🇺   🇩🇪   🇳🇱      TCP  ·  каждые {period} мин.",
         ]
-        if paused > time.time():
-            lines.append("⏳ Лимит Globalping до " + w.stamp(paused) + " МСК")
         controls = []
+        counts = {"ok": 0, "bad": 0, "unknown": 0}
         for row in rows:
             samples = w.latest(self.db, row)
-            label = w.status(samples) if row["last"] else "⚪ Ожидается первый замер"
-            if row["last"] and time.time() - row["last"] > period * 60 + 180:
-                label = "⚪ Данные устарели"
-            lines.append(f"\n{row['name']}  ·  {label}")
-            if row["last"]:
-                lines.append(
-                    w.stamp(row["last"]) + " МСК" + ("  ·  🔕" if row["muted"] else "")
-                )
-            controls.append(
-                [(label.split()[0] + "  " + row["name"], f"view:{row['id']}")]
+            icon = w.status(samples).split()[0]
+            if time.time() - row["last"] > period * 60 + 180:
+                icon = "⚪"
+            category = (
+                "ok" if icon == "🟢" else "bad" if icon in ("🟠", "🔴") else "unknown"
             )
-        if not rows:
-            lines.append(
-                "\nДобавь свой сервер. Для замеров нужны только публичный IP и TCP-порт."
-            )
+            counts[category] += 1
+            suffix = "  🔕" if row["muted"] else ""
+            controls.append([(f"{icon}   {row['name']}{suffix}", f"view:{row['id']}")])
+        if rows:
+            lines += [
+                "",
+                f"🟢  {counts['ok']}   ·   Все точки отвечают",
+                f"🟠  {counts['bad']}   ·   Есть пропуски",
+                f"⚪  {counts['unknown']}   ·   Не хватает данных",
+                "",
+                "Выбери сервер, чтобы увидеть задержку и историю.",
+            ]
+        else:
+            lines += [
+                "",
+                "Добавь первый сервер. Достаточно IP и номера TCP-порта из Happ.",
+                "",
+                "Не присылай ключи или ссылку VLESS.",
+            ]
+        if paused > time.time():
+            lines.append("⏳ Лимит Globalping до " + w.stamp(paused) + " МСК")
         if len(rows) < w.MAX_SERVERS:
             controls.append([("＋ Добавить сервер", "add")])
         controls += [
-            [("↻ Обновить экран", "home"), ("Настройки", "settings")],
+            [("↻ Обновить экран", "home"), ("⚙ Настройки", "settings")],
             [("Как читать результаты", "help")],
         ]
         self.screen("\n".join(lines), controls)
@@ -148,7 +182,9 @@ class Bot:
     def card(self, row, note=""):
         sid = row["id"]
         samples = w.latest(self.db, row)
-        lines = ["📡  " + row["name"] + f"  ·  TCP {row['port']}", note]
+        lines = [f"📡  {row['name']}    /    TCP {row['port']}", ""]
+        if note:
+            lines.append(note)
         if row["last"]:
             lines += [
                 w.status(samples),
@@ -168,13 +204,17 @@ class Bot:
         if paused > time.time():
             lines.append("Лимит Globalping до " + w.stamp(paused) + " МСК")
         controls = [
-            [("Проверить сейчас", f"now:{sid}"), ("↻ Экран", f"view:{sid}")],
-            [(f"{days} дн.", f"stats:{sid}:{days}") for days in (1, 7, 30)],
+            [("Проверить сейчас", f"now:{sid}"), ("↻ Обновить", f"view:{sid}")],
+            [
+                (title, f"stats:{sid}:{days}")
+                for days, title in ((1, "24 часа"), (7, "7 дней"), (30, "30 дней"))
+            ],
             [
                 ("График", f"chart:{sid}"),
                 ("🔔 Включить" if row["muted"] else "🔕 Отключить", f"mute:{sid}"),
             ],
-            [("‹ Обзор", "home"), ("Удалить", f"remove:{sid}")],
+            [("Переименовать", f"rename:{sid}"), ("Удалить", f"remove:{sid}")],
+            HOME,
         ]
         self.screen("\n".join(lines), controls)
 
@@ -235,6 +275,16 @@ class Bot:
             self.dialog = None
             return self.overview()
         state = self.dialog
+        if "rename" in state:
+            name = " ".join(text.split())
+            if not 1 <= len(name) <= 32 or "://" in name:
+                return self.screen("Укажи название до 32 символов.", [HOME])
+            with self.db:
+                self.db.execute(
+                    "UPDATE servers SET name=? WHERE id=?", (name, state["rename"])
+                )
+            self.dialog = None
+            return self.overview()
         if "delete" in state:
             self.dialog = None
             return self.overview()
@@ -246,9 +296,9 @@ class Bot:
                 )
             state["name"] = " ".join(text.split())
             return self.screen(
-                "2 / 3  ·  Адрес\n\nПришли публичный IP и один TCP-порт через пробел.\n"
-                "Формат — IP 443. Не присылай ссылку VLESS или ключи.\n\n"
-                "Сообщение пройдёт через Telegram. Для приватного добавления используй консоль VPS.",
+                "2 / 3  ·  Адрес\n\nПришли IP или IP:порт. Без порта предложу 443.\n"
+                "Если порт другой, укажи его как в Happ. Ключи не нужны.\n\n"
+                "Сообщение пройдёт через Telegram. Чтобы не передавать IP в Telegram, добавь его в консоли VPS.",
                 [HOME],
             )
         if "ip" in state:
@@ -257,7 +307,7 @@ class Bot:
             state["ip"], state["port"] = w.endpoint(text)
         except ValueError:
             return self.screen(
-                "Нужны публичный IP и TCP-порт через пробел. Ссылки не принимаются.",
+                "Проверь публичный IP и порт. Ссылки не принимаются.",
                 [HOME],
             )
         return self.confirm()
@@ -279,7 +329,7 @@ class Bot:
                 return self.screen("Подтверждение устарело.", [HOME])
             self.dialog = None
             try:
-                sid = w.add(self.db, d["name"], d["ip"], d["port"])
+                sid = w.add(self.db, d["name"], d["ip"], d["port"], notify=True)
             except ValueError as exc:
                 return self.screen(str(exc), [HOME])
             WAKE.set()
@@ -328,6 +378,11 @@ class Bot:
         if not row:
             return self.overview()
         back = [[("‹ " + row["name"], f"view:{sid}")]]
+        if cmd == "rename":
+            self.dialog = {"rename": sid, "expires": now + 300}
+            return self.screen(
+                "Новое название\n\nПришли до 32 символов. История сохранится.", back
+            )
         if cmd == "remove":
             self.dialog = {
                 "delete": sid,
@@ -362,7 +417,9 @@ class Bot:
             if now < w.setting(self.db, "pause"):
                 return self.card(row, "Ручной замер временно недоступен.")
             if row["manual"] or now - row["last"] < 120:
-                return self.card(row, "Между запросами нужно подождать 2 минуты.")
+                return self.card(
+                    row, "Замер уже в очереди или прошло меньше двух минут."
+                )
             with self.db:
                 self.db.execute("UPDATE servers SET manual=1,due=0 WHERE id=?", (sid,))
             WAKE.set()
@@ -426,6 +483,23 @@ def run():
         if w.setting(db, "bot_id") != bot_id:
             w.put(db, "offset", 0)
             w.put(db, "bot_id", bot_id)
+    try:
+        tg(
+            "setMyCommands",
+            commands=[
+                {"command": "start", "description": "Обзор серверов"},
+                {"command": "status", "description": "Последние измерения"},
+                {"command": "cancel", "description": "Отменить ввод"},
+            ],
+        )
+    except HTTPError as exc:
+        if exc.code in (401, 404):
+            raise SystemExit(
+                "Telegram отклонил токен. Проверьте конфигурацию."
+            ) from None
+        LOG.warning("Команды недоступны, Telegram HTTP %s", exc.code)
+    except SERVICE_ERRORS:
+        LOG.warning("Не удалось обновить команды Telegram.")
     thread = threading.Thread(target=scheduler, args=(path,), daemon=True)
     thread.start()
     offset = w.setting(db, "offset")

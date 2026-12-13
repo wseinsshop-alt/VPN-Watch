@@ -37,6 +37,14 @@ def request(url, data=None, timeout=12):
 
 def endpoint(value):
     parts = value.split()
+    if len(parts) == 1:
+        host = parts[0]
+        if host.count(":") == 1:
+            parts = host.split(":")
+        elif host.startswith("[") and "]:" in host:
+            parts = host[1:].split("]:", 1)
+        else:
+            parts = [host, "443"]
     if len(parts) != 2 or not re.fullmatch(r"[0-9]{1,5}", parts[1]):
         raise ValueError("Нужны IP и один порт через пробел.")
     addr = ipaddress.ip_address(parts[0])
@@ -151,17 +159,19 @@ def put(db, key, value):
     db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
 
 
-def add(db, name, ip, port):
+def add(db, name, ip, port, notify=False):
     ip, port = endpoint(f"{ip} {port}")
     name = " ".join(name.split())
     if not 1 <= len(name) <= 32 or "://" in name:
         raise ValueError("Укажи название до 32 символов.")
     with db:
+        db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT count(*) FROM servers").fetchone()[0] >= MAX_SERVERS:
             raise ValueError("Для бесплатного режима доступно до 6 серверов.")
         try:
             return db.execute(
-                "INSERT INTO servers(name,ip,port) VALUES(?,?,?)", (name, ip, port)
+                "INSERT INTO servers(name,ip,port,manual) VALUES(?,?,?,?)",
+                (name, ip, port, int(notify)),
             ).lastrowid
         except sqlite3.IntegrityError:
             raise ValueError(
@@ -190,7 +200,7 @@ def status(samples):
     if len(bad) == len(REGIONS):
         return "🔴 Нет ответа со всех точек"
     if bad == ["RU"] and any(samples.get(k, (0,))[0] for k in ("DE", "NL")):
-        return "🟠 Нет ответа из РФ, за рубежом есть"
+        return "🟠 Из РФ нет ответа, из Европы есть"
     if bad:
         return (
             "🟠 Нет ответа из части точек"
