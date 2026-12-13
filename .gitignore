@@ -1,0 +1,11 @@
+config.json
+data/
+*.db*
+*.env
+.env
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+*.zip
+.ruff_cache/
