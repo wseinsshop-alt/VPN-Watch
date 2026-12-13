@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import tempfile
 import time
@@ -151,6 +152,25 @@ class TestMonitor(unittest.TestCase):
         self.record(BAD, BAD, BAD, {}, GOOD)
         self.assertIn("восстановлен", self.alerts()[-1])
         self.assertEqual(len(self.alerts()), 2)
+
+    def test_reports(self):
+        self.bot.action(f"reports:{self.sid}", START)
+        self.bot.action(f"reports:{self.sid}:60", START)
+        with closing(w.connect(self.path)) as worker:
+            w.record(worker, self.sid, START + 900, GOOD)
+            w.maintenance(worker, START + 3599)
+            self.assertFalse(self.alerts())
+            w.maintenance(worker, START + 3600)
+            w.maintenance(worker, START + 3600)
+            self.assertEqual(len(self.alerts()), 1)
+            self.assertIn("100.0%", self.alerts()[0])
+            w.maintenance(worker, START + 18001)
+            self.assertEqual(len(self.alerts()), 2)
+            self.assertIn("нет данных", self.alerts()[1])
+        self.bot.action(f"reports:{self.sid}:0", START + 18002)
+        w.maintenance(self.db, START + 22000)
+        self.assertEqual(len(self.alerts()), 2)
+        self.assertIsNone(w.report(self.db, self.sid))
 
     def test_stats(self):
         self.record(BAD, {}, GOOD)

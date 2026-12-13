@@ -143,6 +143,9 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS gaps(
       sid INTEGER REFERENCES servers ON DELETE CASCADE, country TEXT,
       amount INTEGER, PRIMARY KEY(sid,country));
+    CREATE TABLE IF NOT EXISTS reports(
+      sid INTEGER PRIMARY KEY REFERENCES servers ON DELETE CASCADE,
+      minutes INTEGER NOT NULL, due INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS budget(ts INTEGER);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,
       sid INTEGER REFERENCES servers ON DELETE CASCADE, body TEXT, created INTEGER);
@@ -354,10 +357,43 @@ def chart(db, sid):
     return "\n".join(result)
 
 
+REPORTS = {15: "15 мин", 30: "30 мин", 60: "1 ч", 180: "3 ч",
+           360: "6 ч", 720: "12 ч", 1440: "24 ч", 0: "Выкл."}
+
+
+def report(db, sid):
+    return db.execute("SELECT * FROM reports WHERE sid=?", (sid,)).fetchone()
+
+
+def set_report(db, sid, minutes, now):
+    if minutes not in REPORTS:
+        raise ValueError("Invalid report interval")
+    with db:
+        if minutes:
+            db.execute("INSERT OR REPLACE INTO reports VALUES(?,?,?)",
+                       (sid, minutes, int(now) + minutes * 60))
+        else:
+            db.execute("DELETE FROM reports WHERE sid=?", (sid,))
+
+
 def maintenance(db, ts):
     today = datetime.fromtimestamp(ts, MSK)
     date = int(today.strftime("%Y%m%d"))
     with db:
+        due = db.execute(
+            "SELECT r.*, s.name FROM reports r JOIN servers s ON s.id=r.sid WHERE r.due<=?",
+            (ts,),
+        ).fetchall()
+        for row in due:
+            sid, minutes = row["sid"], row["minutes"]
+            step = minutes * 60
+            next_due = row["due"] + ((ts - row["due"]) // step + 1) * step
+            if not db.execute("UPDATE reports SET due=? WHERE sid=? AND due=? AND minutes=?",
+                              (next_due, sid, row["due"], minutes)).rowcount:
+                continue
+            body = (f"📊  {row['name']}  ·  за {REPORTS[minutes]}\n"
+                    f"{stamp(ts)} МСК\n\n" + summary(db, sid, ts - step))
+            db.execute("INSERT INTO outbox(sid,body,created) VALUES(?,?,?)", (sid, body, ts))
         if setting(db, "clean") != date:
             db.execute("DELETE FROM samples WHERE ts<?", (ts - 31 * 86400,))
             db.execute("DELETE FROM outbox WHERE created<?", (ts - 86400,))

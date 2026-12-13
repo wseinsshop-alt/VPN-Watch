@@ -203,12 +203,13 @@ class Bot:
         paused = w.setting(self.db, "pause")
         if paused > time.time():
             lines.append("Лимит Globalping до " + w.stamp(paused) + " МСК")
+        schedule = w.report(self.db, sid)
+        interval = w.REPORTS[schedule["minutes"] if schedule else 0]
+        if schedule:
+            lines.append("\n📬 Следующий отчёт · " + w.stamp(schedule["due"]) + " МСК")
         controls = [
             [("Проверить сейчас", f"now:{sid}"), ("↻ Обновить", f"view:{sid}")],
-            [
-                (title, f"stats:{sid}:{days}")
-                for days, title in ((1, "24 часа"), (7, "7 дней"), (30, "30 дней"))
-            ],
+            [(f"📬 Интервал отчётов · {interval}", f"reports:{sid}")],
             [
                 ("График", f"chart:{sid}"),
                 ("🔔 Включить" if row["muted"] else "🔕 Отключить", f"mute:{sid}"),
@@ -395,13 +396,21 @@ class Bot:
                 + "» и локальную историю? Уже начатый замер может завершиться.",
                 [[("Да, удалить", "delete:" + self.dialog["nonce"])], *back],
             )
-        if cmd == "stats" and len(args) == 2 and args[1] in ("1", "7", "30"):
-            days = int(args[1])
+        if cmd == "reports":
+            if len(args) == 2 and args[1] in map(str, w.REPORTS):
+                minutes = int(args[1])
+                w.set_report(self.db, sid, minutes, now)
+                return self.card(row, "Отчёты отключены." if not minutes else "Интервал сохранён.")
+            schedule = w.report(self.db, sid)
+            active = schedule["minutes"] if schedule else 0
+            choices = [(("✓ " if value == active else "") + label, f"reports:{sid}:{value}")
+                       for value, label in w.REPORTS.items()]
             return self.screen(
-                f"📊  {row['name']}  ·  {days} дн.\n\n"
-                + w.summary(self.db, sid, now - days * 86400)
-                + "\n\nДоля успешных замеров. Пропущенные данные исключены из процента.",
-                back,
+                f"📬  {row['name']}\n\nКак часто присылать отчёт?\n"
+                "Первый придёт через выбранный интервал. Частота проверок и тревоги не изменятся.\n\n"
+                f"Сейчас проверяем каждые {w.setting(self.db, 'period', 5)} мин. "
+                "Если выбрать интервал короче, часть отчётов может прийти без данных.",
+                [choices[i:i+2] for i in range(0, len(choices), 2)] + back,
             )
         if cmd == "chart":
             return self.screen(
