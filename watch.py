@@ -3,17 +3,21 @@
 import http.client
 import ipaddress
 import json
-import math
+import random
 import re
 import sqlite3
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 REGIONS = {"RU": "🇷🇺 Россия", "DE": "🇩🇪 Германия", "NL": "🇳🇱 Нидерланды"}
 MSK = timezone(timedelta(hours=3))
 API = "https://api.globalping.io/v1/measurements"
+CHECK_HOST = "https://check-host.net"
+NETWORK_ERRORS = (OSError, http.client.HTTPException, ValueError, OverflowError)
 INTERVALS = (5, 10, 15, 30, 60)
 MAX_SERVERS = 6
 BUDGET = 240
@@ -26,6 +30,7 @@ def stamp(ts):
 def request(url, data=None, timeout=12):
     payload = json.dumps(data).encode() if data is not None else None
     headers = {
+        "Accept": "application/json",
         "Content-Type": "application/json",
         "User-Agent": "VPN-Watch/1.0 (https://github.com/wseinsshop-alt/VPN-Watch)",
     }
@@ -62,13 +67,17 @@ def endpoint(value):
 def parse_result(data):
     """Missing probes, bad metrics and provider failures are not server outages."""
     samples = {}
-    if data.get("status") != "finished":
+    if data.get("status") not in ("finished", "in-progress") or not isinstance(data.get("results"), list):
         return samples
-    for item in data.get("results", []):
-        country = item.get("probe", {}).get("country")
+    for item in data["results"]:
+        if not isinstance(item, dict) or not isinstance(item.get("probe"), dict):
+            continue
+        country = item["probe"].get("country")
         result = item.get("result") or {}
-        stats = result.get("stats") or {}
-        if country not in REGIONS or result.get("status") != "finished":
+        if not isinstance(country, str) or country not in REGIONS or not isinstance(result, dict):
+            continue
+        stats = result.get("stats")
+        if result.get("status") != "finished" or not isinstance(stats, dict):
             continue
         total, rcv, avg = stats.get("total"), stats.get("rcv"), stats.get("avg")
         if (
@@ -80,9 +89,44 @@ def parse_result(data):
             continue
         if not rcv:
             samples[country] = (0, None)
-        elif type(avg) in (int, float) and math.isfinite(avg) and avg >= 0:
+        elif type(avg) in (int, float) and 0 <= avg <= sys.float_info.max:
             samples[country] = (1, round(avg, 1))
     return samples
+
+
+def poll(url, provider, parse, done, fetch, sleep):
+    """Retry reads of one job. Never resubmit a measurement after a lost response."""
+    samples = {}
+    issue = f"{provider} · замер не завершён"
+    deadline = time.monotonic() + 30
+    for delay in (2, 3, 4, 5, 5, 5):
+        if time.monotonic() + delay > deadline:
+            break
+        sleep(delay)
+        try:
+            data = fetch(url)
+        except HTTPError as exc:
+            if exc.code == 429:
+                return samples, "Лимит " + provider
+            issue = f"{provider} HTTP {exc.code}"
+            if exc.code < 500 and exc.code != 408:
+                break
+            continue
+        except NETWORK_ERRORS:
+            issue = "Нет ответа от " + provider
+            continue
+        if not isinstance(data, dict):
+            issue = f"{provider} · неверный формат ответа"
+            continue
+        samples.update(parse(data))
+        if done(data, samples):
+            return samples, "" if samples else f"{provider} · нет результатов от точек"
+        issue = f"{provider} · замер не завершён"
+    return samples, issue
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", value)
 
 
 def measure(ip, port, fetch=request, sleep=time.sleep):
@@ -96,30 +140,85 @@ def measure(ip, port, fetch=request, sleep=time.sleep):
     }
     try:
         job = fetch(API, body)
-        mid = job.get("id", "")
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", mid):
-            return {}, "Нет ID замера"
-        for delay in (2, 3, 4, 5, 5, 5):
-            sleep(delay)
-            data = fetch(API + "/" + mid)
-            if data.get("status") == "finished":
-                samples = parse_result(data)
-                return samples, "" if samples else "Нет результатов от точек"
-        return {}, "Замер не завершён"
+        if not isinstance(job, dict) or not valid_id(job.get("id")):
+            return {}, "Globalping · нет ID замера"
+        return poll(API + "/" + job["id"], "Globalping", parse_result,
+                    lambda data, samples: data.get("status") == "finished" or len(samples) == len(REGIONS),
+                    fetch, sleep)
     except HTTPError as exc:
         return (
             {},
             "Лимит Globalping" if exc.code == 429 else f"Globalping HTTP {exc.code}",
         )
-    except (
-        OSError,
-        http.client.HTTPException,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-    ):
+    except NETWORK_ERRORS:
         return {}, "Нет ответа от Globalping"
+
+
+def backup_nodes(directory, missing):
+    choices = {k: [] for k in REGIONS if k in missing}
+    nodes = directory.get("nodes") if isinstance(directory, dict) else None
+    if isinstance(nodes, dict):
+        for name, info in nodes.items():
+            loc = info.get("location") if isinstance(info, dict) else None
+            if not isinstance(loc, list) or not loc or not isinstance(loc[0], str):
+                continue
+            country = loc[0].upper()
+            if country in choices and re.fullmatch(r"[a-z0-9-]+\.node\.check-host\.net", name):
+                choices[country].append(name)
+    return {random.choice(names): country for country, names in choices.items() if names}
+
+
+def parse_backup(data, selected, ip):
+    samples = {}
+    for node, country in selected.items():
+        results = data.get(node)
+        if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+            continue
+        result = results[0]
+        if result.get("error"):
+            if result["error"] in ("Connection timed out", "Connection refused"):
+                samples[country] = (0, None)
+            continue
+        seconds = result.get("time")
+        if type(seconds) not in (int, float) or not 0 <= seconds < sys.float_info.max / 1000:
+            continue
+        if not isinstance(result.get("address"), str):
+            continue
+        try:
+            if str(ipaddress.ip_address(result.get("address"))) == ip:
+                samples[country] = (1, round(seconds * 1000, 1))
+        except ValueError:
+            continue
+    return samples
+
+
+def check_host(ip, port, missing, fetch=request, sleep=time.sleep):
+    ip, port = endpoint(f"{ip} {port}")
+    try:
+        nodes = backup_nodes(fetch(CHECK_HOST + "/nodes/hosts"), missing)
+        if not nodes:
+            return {}, "Check-Host · нет доступных точек"
+        host = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+        query = urlencode({"host": host, "node": list(nodes)}, doseq=True)
+        job = fetch(CHECK_HOST + "/check-tcp?" + query)
+        if not isinstance(job, dict) or job.get("ok") != 1 or not valid_id(job.get("request_id")):
+            return {}, "Check-Host · запрос отклонён"
+        assigned = job.get("nodes")
+        if not isinstance(assigned, dict):
+            return {}, "Check-Host · нет списка точек"
+        selected = {name: country for name, country in nodes.items()
+                    if isinstance(assigned.get(name), list) and assigned[name]
+                    and assigned[name][0] == country.lower()}
+        if not selected:
+            return {}, "Check-Host · нет запрошенных точек"
+        return poll(CHECK_HOST + "/check-result/" + job["request_id"], "Check-Host",
+                    lambda data: parse_backup(data, selected, ip),
+                    lambda data, samples: all(k in samples for k in selected.values())
+                    or all(data.get(k) is not None for k in selected), fetch, sleep)
+    except HTTPError as exc:
+        return {}, "Лимит Check-Host" if exc.code == 429 else f"Check-Host HTTP {exc.code}"
+    except NETWORK_ERRORS:
+        return {}, "Нет ответа от Check-Host"
 
 
 def connect(path):
@@ -227,6 +326,57 @@ def details(samples):
     return "\n".join(lines)
 
 
+def previous(db, sid, samples):
+    """Show old readings separately, never use them for health or percentages."""
+    lines = []
+    for key in REGIONS:
+        if key in samples:
+            continue
+        last = db.execute(
+            "SELECT ts,ok,ms FROM samples WHERE sid=? AND country=? AND ok IS NOT NULL "
+            "ORDER BY ts DESC LIMIT 1", (sid, key)
+        ).fetchone()
+        if last:
+            value = f"{last['ms']:g} мс" if last["ok"] else "нет ответа"
+            lines.append(f"{key} · {value} · {stamp(last['ts'])} МСК")
+    return "\nПрошлые результаты\n" + "\n".join(lines) if lines else ""
+
+
+def backup_enabled(db):
+    return setting(db, "check_host") == 1
+
+
+def available(db, ts):
+    return setting(db, "pause") <= ts or (backup_enabled(db) and setting(db, "backup_pause") <= ts)
+
+
+def run_check(db, row, ts):
+    ip, port = row["ip"], row["port"]
+    if setting(db, "pause") > ts:
+        samples, primary = {}, "Globalping на паузе"
+    else:
+        samples, primary = measure(ip, port)
+    missing = REGIONS.keys() - samples.keys()
+    notes = [primary] if primary else []
+    if missing and backup_enabled(db):
+        if setting(db, "backup_pause") > ts:
+            notes.append("Check-Host на паузе")
+        else:
+            extra, backup_issue = check_host(ip, port, missing)
+            filled = [k for k in REGIONS if k in missing and k in extra]
+            if filled:
+                samples.update({k: extra[k] for k in filled})
+                notes.append("Резерв Check-Host · " + ", ".join(filled))
+            if backup_issue:
+                notes.append(backup_issue)
+    if len(samples) < len(REGIONS):
+        absent = ", ".join(k for k in REGIONS if k not in samples)
+        notes.append("Нет результата от точек · " + absent)
+        if not backup_enabled(db):
+            notes.append("В настройках можно включить резерв Check-Host.")
+    record(db, row["id"], int(time.time()), samples, "\n".join(notes))
+
+
 def record(db, sid, ts, samples, issue=""):
     """Update regional incident state and queue notifications in one transaction."""
     with db:
@@ -281,13 +431,15 @@ def record(db, sid, ts, samples, issue=""):
             )
         missing = 0 if samples else row["missing"] + 1
         if missing == 3:
-            notes.append("⚪ Три замера без данных. Проверь доступ к Globalping.")
+            notes.append("⚪ Три замера без данных. Проверь доступ к сервисам измерений.")
         if samples and row["missing"] >= 3:
             notes.append("📡 Измерения снова поступают.")
-        if issue == "Лимит Globalping":
-            put(db, "pause", ts + 900)
-            if row["issue"] != issue:
-                notes.append("⏳ Лимит Globalping. Пауза 15 минут.")
+        for key, name in (("pause", "Globalping"), ("backup_pause", "Check-Host")):
+            limit = "Лимит " + name
+            if limit in issue.splitlines():
+                put(db, key, ts + 900)
+                if limit not in row["issue"]:
+                    notes.append(f"⏳ Пауза {name} на 15 минут.")
         db.execute(
             "UPDATE servers SET last=?,due=?,issue=?,missing=?,manual=0 WHERE id=?",
             (ts, ts + setting(db, "period", 5) * 60, issue, missing, sid),
@@ -315,7 +467,7 @@ def claim(db, ts):
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM budget WHERE ts<=?", (ts - 3600,))
         if (
-            setting(db, "pause") > ts
+            not available(db, ts)
             or db.execute("SELECT count(*) FROM budget").fetchone()[0] * 3 >= BUDGET
         ):
             return None
@@ -337,8 +489,11 @@ def summary(db, sid, since):
     )}
     for key, label in REGIONS.items():
         r = totals.get(key)
-        if not r or not r["known"]:
-            lines.append(f"{label}  ·  нет данных")
+        if not r:
+            lines.append(f"{label}  ·  нет данных за интервал")
+            continue
+        if not r["known"]:
+            lines.append(f"{label}  ·  без данных {r['n']} из {r['n']}")
             continue
         percent = 100 * r["good"] / r["known"]
         avg = f" · {r['ms']:.0f} мс" if r["ms"] is not None else ""
@@ -387,7 +542,7 @@ def maintenance(db, ts):
     date = int(today.strftime("%Y%m%d"))
     with db:
         due = db.execute(
-            "SELECT r.*, s.name FROM reports r JOIN servers s ON s.id=r.sid WHERE r.due<=?",
+            "SELECT r.*, s.name, s.last, s.issue FROM reports r JOIN servers s ON s.id=r.sid WHERE r.due<=?",
             (ts,),
         ).fetchall()
         for row in due:
@@ -406,6 +561,12 @@ def maintenance(db, ts):
                 continue
             body = (f"📊  {row['name']}  ·  за {REPORTS[minutes]}\n"
                     f"{stamp(ts)} МСК\n\n" + summary(db, sid, ts - step))
+            if row["last"] < ts - step:
+                body += "\n\nВ этом интервале замеров не было."
+                if row["last"]:
+                    body += " Последний замер · " + stamp(row["last"]) + " МСК."
+            elif row["issue"]:
+                body += "\n\nПоследний замер · " + row["issue"]
             db.execute("INSERT INTO outbox(sid,body,created) VALUES(?,?,?)", (sid, body, ts))
         if setting(db, "clean") != date:
             db.execute("DELETE FROM samples WHERE ts<?", (ts - 31 * 86400,))

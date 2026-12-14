@@ -93,6 +93,112 @@ class TestMonitor(unittest.TestCase):
             x["result"]["stats"] = stats
             self.assertFalse(w.parse_result({"status": "finished", "results": [x]}))
 
+    def test_partial_results_survive_poll_errors_and_malformed_peers(self):
+        fetch = Mock(side_effect=[
+            {"id": "test"},
+            {"status": "in-progress", "results": [None, item("DE"), item("NL", status="in-progress")]},
+            HTTPError("", 503, "", {}, None), TimeoutError(),
+            {"status": "finished", "results": [item("RU", 0), {"probe": None}]},
+        ])
+        samples, issue = w.measure(IP, 443, fetch, Mock())
+        self.assertEqual(samples, {"DE": (1, 19.2), "RU": (0, None)})
+        self.assertFalse(issue)
+        self.assertTrue(all(c.args == (w.API + "/test",) for c in fetch.call_args_list[1:]))
+
+    def test_incomplete_measurement_keeps_finished_probes(self):
+        part = {"status": "in-progress", "results": [item("RU"), item("DE", status="failed")]}
+        fetch = Mock(side_effect=[{"id": "test"}] + [part] * 6)
+        samples, issue = w.measure(IP, 443, fetch, Mock())
+        self.assertEqual(samples, {"RU": (1, 19.2)})
+        self.assertIn("не завершён", issue)
+
+    def test_check_host_contract(self):
+        from urllib.parse import parse_qs, urlsplit
+        ru, de, nl = (k + "1.node.check-host.net" for k in ("ru", "de", "nl"))
+        directory = {n: {"location": [n[:2], "city"]} for n in (ru, de, nl)}
+        fetch = Mock(side_effect=[
+            {"nodes": directory},
+            {"ok": 1, "request_id": "aa11", "nodes": {de: ["de"], nl: ["nl"]}},
+            {de: [{"time": 0.01232, "address": IP}], nl: None},
+            {nl: [{"error": "Connection timed out"}]},
+        ])
+        data, why = w.check_host(IP, 8443, {"DE", "NL"}, fetch, Mock())
+        self.assertEqual(data, {"DE": (1, 12.3), "NL": (0, None)})
+        self.assertFalse(why)
+        query = parse_qs(urlsplit(fetch.call_args_list[1].args[0]).query)
+        self.assertEqual(query, {"host": [IP + ":8443"], "node": [de, nl]})
+        fetch.assert_called_with(w.CHECK_HOST + "/check-result/aa11")
+
+    def test_backup_rejects_unknown_failures_or_wrong_address(self):
+        for result in (None, [], [None], [{"error": "Network is unreachable"}],
+                       [{"time": True, "address": IP}], [{"time": 1, "address": "8.8.4.4"}],
+                       [{"time": float("inf"), "address": IP}]):
+            self.assertFalse(w.parse_backup({"node": result}, {"node": "NL"}, IP))
+
+    def test_backup_requires_confirmation_survives_restart_and_can_be_disabled(self):
+        self.bot.action("backup", START)
+        self.assertIn("IP и порт", self.tg.call_args.kwargs["text"])
+        self.bot.action("backup_on:" + self.bot.dialog["backup"], START + 301)
+        self.assertFalse(w.backup_enabled(self.db))
+        self.bot.action("backup", START + 302)
+        confirm = self.tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.bot.action(confirm, START + 303)
+        with closing(w.connect(self.path)) as db:
+            self.assertTrue(w.backup_enabled(db))
+        self.bot.action("backup", START + 304)
+        self.bot.action(confirm, START + 305)
+        self.assertFalse(w.backup_enabled(self.db))
+
+    def test_no_backup_by_default_and_no_duplicate_checks(self):
+        with patch("watch.measure", return_value=({}, "Globalping HTTP 403")), patch("watch.check_host") as backup:
+            w.run_check(self.db, w.current(self.db, 1), START)
+            backup.assert_not_called()
+        self.assertIn("403", w.current(self.db, 1)["issue"])
+        with self.db:
+            w.put(self.db, "check_host", 1)
+        with patch("watch.measure", return_value=(BAD, "")), patch("watch.check_host") as backup:
+            w.run_check(self.db, w.current(self.db, 1), START)
+            backup.assert_not_called()
+
+    def test_backup_only_fills_gaps_and_respects_failures(self):
+        with self.db:
+            w.put(self.db, "check_host", 1)
+        with patch("watch.measure", return_value=({"RU": (0, None)}, "")), \
+                patch("watch.check_host", return_value=(GOOD, "")) as backup:
+            w.run_check(self.db, w.current(self.db, 1), START)
+        backup.assert_called_once_with(IP, 443, {"DE", "NL"})
+        row = w.current(self.db, 1)
+        self.assertEqual(w.latest(self.db, row), BAD)
+        self.assertIn("Check-Host · DE, NL", row["issue"])
+
+    def test_independent_provider_pauses(self):
+        with self.db:
+            w.put(self.db, "check_host", 1)
+        with patch("watch.measure", return_value=({}, "Лимит Globalping")) as first, \
+                patch("watch.check_host", side_effect=[(GOOD, ""), ({}, "Лимит Check-Host")]), \
+                patch("watch.time.time", side_effect=[START, START + 300]):
+            w.run_check(self.db, w.claim(self.db, START), START)
+            self.assertEqual(w.latest(self.db, w.current(self.db, 1)), GOOD)
+            w.run_check(self.db, w.claim(self.db, START + 300), START + 300)
+            first.assert_called_once()
+            self.assertIsNone(w.claim(self.db, START + 600))
+            self.assertIsNotNone(w.claim(self.db, START + 900))
+
+    def test_previous_is_only_a_label_and_report_explains_gap(self):
+        self.record(GOOD)
+        w.set_report(self.db, 1, 15, START + 10)
+        w.record(self.db, 1, START + 300, {}, "Globalping HTTP 403")
+        self.bot.action("view:1", START + 301)
+        text = self.tg.call_args.kwargs["text"]
+        self.assertIn("Прошлые результаты", text)
+        self.assertIn(w.stamp(START), text)
+        self.assertFalse(w.latest(self.db, w.current(self.db, 1)))
+        w.maintenance(self.db, START + 910)
+        report = self.alerts()[-1]
+        self.assertIn("403", report)
+        self.assertNotIn("100.0%", report)
+        self.assertNotIn("23.5", report)
+
     def test_endpoint(self):
         for text in (
             "127.0.0.1 22",

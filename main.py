@@ -162,10 +162,17 @@ class Bot:
             with self.db:
                 self.db.execute("DELETE FROM outbox WHERE id=?", (alert["id"],))
 
+    def pauses(self):
+        lines = []
+        for key, name in (("pause", "Globalping"), ("backup_pause", "Check-Host")):
+            until = w.setting(self.db, key)
+            if until > time.time() and (key == "pause" or w.backup_enabled(self.db)):
+                lines.append(f"⏳ Лимит {name} до {w.stamp(until)} МСК")
+        return lines
+
     def overview(self):
         rows = self.db.execute("SELECT * FROM servers ORDER BY id").fetchall()
         period = w.setting(self.db, "period", 5)
-        paused = w.setting(self.db, "pause")
         lines = [
             "📡  VPN WATCH    /    Обзор",
             f"🇷🇺   🇩🇪   🇳🇱      TCP  ·  каждые {period} мин.",
@@ -199,8 +206,7 @@ class Bot:
                 "",
                 "Не присылай ключи или ссылку VLESS.",
             ]
-        if paused > time.time():
-            lines.append("⏳ Лимит Globalping до " + w.stamp(paused) + " МСК")
+        lines.extend(self.pauses())
         if len(rows) < w.MAX_SERVERS:
             controls.append([("＋ Добавить сервер", "add")])
         controls += [
@@ -224,15 +230,16 @@ class Bot:
             ]
             if row["issue"]:
                 lines.append(row["issue"])
+            past = w.previous(self.db, sid, samples)
+            if past:
+                lines.append(past)
             if time.time() - row["last"] > w.setting(self.db, "period", 5) * 60 + 180:
                 lines.append("\n⚪ Это прошлый замер. Свежих данных нет.")
         else:
             lines.append("Первый замер в очереди.")
         if row["manual"]:
             lines.append("Результат придёт отдельным сообщением.")
-        paused = w.setting(self.db, "pause")
-        if paused > time.time():
-            lines.append("Лимит Globalping до " + w.stamp(paused) + " МСК")
+        lines.extend(self.pauses())
         schedule = w.report(self.db, sid)
         interval = w.REPORTS[schedule["minutes"] if schedule else 0]
         if schedule:
@@ -247,11 +254,14 @@ class Bot:
             [("Переименовать", f"rename:{sid}"), ("Удалить", f"remove:{sid}")],
             HOME,
         ]
+        if row["last"] and len(samples) < len(w.REGIONS) and not w.backup_enabled(self.db):
+            controls.insert(1, [("Резерв Check-Host", "backup")])
         self.screen("\n".join(lines), controls)
 
     def settings(self):
         minutes = w.setting(self.db, "period", 5)
         daily = w.setting(self.db, "digest")
+        backup = w.backup_enabled(self.db)
         queued = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         servers = self.db.execute("SELECT count(*) FROM servers").fetchone()[0]
         used = (
@@ -263,7 +273,8 @@ class Bot:
         self.screen(
             f"⚙  Настройки\n\nИнтервал в минутах · {minutes}\n"
             f"По расписанию до {servers * 3 * 60 // minutes} тестов в час.\n"
-            f"Локальный счётчик за час · {used} из {w.BUDGET}\n\n"
+            f"Локальный счётчик за час · {used} из {w.BUDGET}\n"
+            "Резерв заполняет пропуски в результатах Globalping.\n\n"
             f"Уведомлений в очереди · {queued}\n"
             "Тревога после трёх пропусков подряд в одной стране. Время московское.",
             [
@@ -272,6 +283,7 @@ class Bot:
                     for i in w.INTERVALS
                 ],
                 [("Отчёт в 20:00  ·  " + ("вкл" if daily else "выкл"), "digest")],
+                [("Резерв Check-Host · " + ("вкл" if backup else "выкл"), "backup")],
                 HOME,
             ],
         )
@@ -318,7 +330,7 @@ class Bot:
                 )
             self.dialog = None
             return self.overview()
-        if "delete" in state:
+        if "delete" in state or "backup" in state:
             self.dialog = None
             return self.overview()
         if "name" not in state:
@@ -347,18 +359,27 @@ class Bot:
 
     def confirm(self):
         d = self.dialog
+        providers = "Globalping и Check-Host" if w.backup_enabled(self.db) else "Globalping"
         self.screen(
             f"3 / 3  ·  {d['name']}\n\n{d['ip']}  ·  TCP {d['port']}\n\n"
-            "Globalping и внешние точки получат IP и порт. Считай эти сведения публичными. "
+            f"{providers} и внешние точки получат IP и порт. Считай эти сведения публичными. "
             "Добавляй только свой сервер или сервер с разрешением владельца.",
             [[("Мой сервер · начать замеры", "accept:" + d["nonce"])], HOME],
         )
 
     def action(self, data, now):
         cmd, *args = data.split(":")
+        if cmd == "backup_on":
+            d, self.dialog = self.dialog, None
+            if not d or args != [d.get("backup")] or now >= d["expires"]:
+                return self.settings()
+            with self.db:
+                w.put(self.db, "check_host", 1)
+            WAKE.set()
+            return self.settings()
         if cmd == "accept":
             d = self.dialog
-            if not d or args != [d["nonce"]] or "ip" not in d:
+            if not d or args != [d.get("nonce")] or "ip" not in d:
                 return self.screen("Подтверждение устарело.", [HOME])
             self.dialog = None
             try:
@@ -375,6 +396,20 @@ class Bot:
             self.dialog = None
             return self.overview()
         self.dialog = None
+        if cmd == "backup":
+            if w.backup_enabled(self.db):
+                with self.db:
+                    w.put(self.db, "check_host", 0)
+                return self.settings()
+            nonce = secrets.token_hex(8)
+            self.dialog = {"backup": nonce, "expires": now + 300}
+            return self.screen(
+                "Резерв Check-Host\n\nЕсли у Globalping нет результата, бот запросит "
+                "TCP-проверку из пропущенных стран. Подключение без ключа и оплаты.\n\n"
+                "Это касается всех текущих и новых серверов. Check-Host и его точки "
+                "получат IP и порт. Отчёт по ссылке может быть публичным.",
+                [[("Включить резерв", "backup_on:" + nonce)], [("‹ Настройки", "settings")]],
+            )
         if cmd == "add":
             self.dialog = {"expires": now + 300, "nonce": secrets.token_hex(8)}
             return self.screen(
@@ -455,7 +490,7 @@ class Bot:
             with self.db:
                 self.db.execute("UPDATE servers SET muted=1-muted WHERE id=?", (sid,))
         if cmd == "now":
-            if now < w.setting(self.db, "pause"):
+            if not w.available(self.db, now):
                 return self.card(row, "Ручной замер временно недоступен.")
             if row["manual"] or now - row["last"] < 120:
                 return self.card(
@@ -489,8 +524,7 @@ def scheduler_session(path):
                     LOG.error("Ошибка подготовки отчёта (%s)", type(exc).__name__)
                 row = w.claim(db, ts)
                 if row:
-                    samples, issue = w.measure(row["ip"], row["port"])
-                    w.record(db, row["id"], int(time.time()), samples, issue)
+                    w.run_check(db, row, ts)
                     continue
             except SERVICE_ERRORS as exc:
                 LOG.error("Замер не завершён (%s)", type(exc).__name__)
@@ -514,10 +548,11 @@ def run():
     path = DATA / "watch.db"
     db = w.connect(path)
     if args.add:
-        print("Globalping получит публичный IP и порт. Только собственные серверы.")
+        providers = "Globalping и Check-Host" if w.backup_enabled(db) else "Globalping"
+        print(f"Публичный IP и порт будут переданы в {providers}. Только собственные серверы.")
         name = input("Название > ")
         ip, port = w.endpoint(input("IP и TCP-порт через пробел > "))
-        if input("Подтверждаю отправку в Globalping (да) > ").strip().lower() == "да":
+        if input(f"Подтверждаю отправку в {providers} (да) > ").strip().lower() == "да":
             w.add(db, name, ip, port)
             print("Добавлено.")
         return
