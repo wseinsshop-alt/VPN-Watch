@@ -210,7 +210,7 @@ class Bot:
             lines += ["", "⚪ Результат устарел" if old or legacy else w.status(samples),
                       f"Последняя проверка · {w.stamp(row['last'])} МСК", "", w.details(samples)]
             if row["issue"] and not legacy:
-                lines.append(row["issue"])
+                lines.extend(["", row["issue"]])
             past = w.previous(self.db, sid, samples)
             if past:
                 lines.append(past)
@@ -544,15 +544,17 @@ def run():
     except SERVICE_ERRORS:
         LOG.warning("Не удалось обновить команды Telegram.")
     # Fresh provider results after upgrading. Preserve history and existing schedules.
-    if not w.setting(db, "check_host_v2"):
+    if not w.setting(db, "check_host_diagnostics"):
         with db:
             db.execute("UPDATE servers SET due=min(due, last+120)")
-            w.put(db, "check_host_v2", int(time.time()))
+            if not w.setting(db, "check_host_v2"):
+                w.put(db, "check_host_v2", int(time.time()))
+            w.put(db, "check_host_diagnostics", 1)
     thread = threading.Thread(target=scheduler, args=(path,), daemon=True)
     thread.start()
     offset = w.setting(db, "offset")
     count = db.execute("SELECT COUNT(*) FROM servers").fetchone()[0]
-    print(f"VPN-Watch 2.0 · Check-Host · серверов {count} · бот запущен. Откройте /start.", flush=True)
+    print(f"VPN-Watch 2.0.1 · Check-Host · серверов {count} · бот запущен. Откройте /start.", flush=True)
     try:
         while not STOP.is_set():
             try:

@@ -112,7 +112,7 @@ def choose_nodes(directory, missing, exclude=()):
     return {random.choice(names): country for country, names in choices.items() if names}
 
 
-def parse_nodes(data, selected, ip):
+def parse_nodes(data, selected, ip, reasons=None):
     samples = {}
     for node, country in selected.items():
         results = data.get(node)
@@ -122,6 +122,8 @@ def parse_nodes(data, selected, ip):
         if result.get("error"):
             if result["error"] in ("Connection timed out", "Connection refused"):
                 samples[country] = (0, None)
+                if reasons is not None:
+                    reasons[country] = result["error"]
             continue
         seconds = result.get("time")
         if type(seconds) not in (int, float) or not 0 <= seconds < sys.float_info.max / 1000:
@@ -136,7 +138,7 @@ def parse_nodes(data, selected, ip):
     return samples
 
 
-def probe_group(ip, port, nodes, fetch, sleep):
+def probe_group(ip, port, nodes, fetch, sleep, reasons=None):
     try:
         host = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         query = urlencode({"host": host, "node": list(nodes)}, doseq=True)
@@ -152,7 +154,7 @@ def probe_group(ip, port, nodes, fetch, sleep):
         if not selected:
             return {}, "Check-Host · нет запрошенных точек"
         return poll(CHECK_HOST + "/check-result/" + job["request_id"], "Check-Host",
-                    lambda data: parse_nodes(data, selected, ip),
+                    lambda data: parse_nodes(data, selected, ip, reasons),
                     lambda data, samples: all(k in samples for k in selected.values())
                     or all(data.get(k) is not None for k in selected), fetch, sleep)
     except HTTPError as exc:
@@ -173,19 +175,36 @@ def measure(ip, port, fetch=request, sleep=time.sleep):
     nodes = choose_nodes(directory, REGIONS)
     if not nodes:
         return {}, "Check-Host не предоставил точки для выбранных стран."
-    first, issue = probe_group(ip, port, nodes, fetch, sleep)
+    first_reason, second_reason = {}, {}
+    first, issue = probe_group(ip, port, nodes, fetch, sleep, first_reason)
     samples = {k: v for k, v in first.items() if v[0]}
     other = choose_nodes(directory, REGIONS.keys() - samples.keys(), exclude=nodes)
     notes = []
     # Never resubmit after an ambiguous connection failure or rate limit.
     if other and (not issue or "нет результатов от точек" in issue or "не завершён" in issue):
-        second, issue = probe_group(ip, port, other, fetch, sleep)
+        second, issue = probe_group(ip, port, other, fetch, sleep, second_reason)
         for country, result in second.items():
             if result[0]:
                 samples[country] = result
                 notes.append(REGIONS[country] + " · ответ со второй точки")
             elif first.get(country) == (0, None):
                 samples[country] = (0, None)
+    failures = {}
+    for country in REGIONS:
+        if samples.get(country) != (0, None):
+            continue
+        errors = {first_reason.get(country), second_reason.get(country)}
+        if errors == {"Connection refused"}:
+            reason = "соединение отклонено"
+        elif errors == {"Connection timed out"}:
+            reason = "истекло время ожидания"
+        else:
+            reason = "отказ и тайм-аут"
+        failures.setdefault(reason, []).append(country)
+    for reason, countries in failures.items():
+        notes.append(", ".join(countries) + " · " + reason)
+    if len(samples) == len(REGIONS) and not any(ok for ok, _ in samples.values()):
+        notes.append("Сверь IP и TCP-порт с активным профилем. Сети Check-Host могут быть ограничены.")
     if issue:
         notes.append(issue)
     elif len(samples) < len(REGIONS):
@@ -319,7 +338,7 @@ def run_check(db, row, ts):
     record(db, row["id"], int(time.time()), samples, issue)
     result = " ".join(f"{key}=" + ("?" if key not in samples else
                       "ok" if samples[key][0] else "failed") for key in REGIONS)
-    print(f"Check-Host · {result}" + (f" · {issue}" if issue else ""), flush=True)
+    print(f"Check-Host · TCP {row['port']} · {result}" + (f" · {issue}" if issue else ""), flush=True)
 
 
 def record(db, sid, ts, samples, issue=""):

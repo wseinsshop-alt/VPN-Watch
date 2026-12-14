@@ -109,9 +109,32 @@ class TestMonitor(unittest.TestCase):
         self.assertTrue(sent[1][0].startswith("nl"))
 
     def test_two_distinct_negative_results_confirm_failure(self):
-        data, _, sent = self.simulate([{"ru": 0, "de": .0235, "nl": .0235}, {"ru": 0}])
+        data, why, sent = self.simulate([{"ru": 0, "de": .0235, "nl": .0235}, {"ru": 0}])
         self.assertEqual(data, BAD)
+        self.assertIn("RU · соединение отклонено", why)
         self.assertTrue(set(sent[0]).isdisjoint(sent[1]))
+
+    def test_all_refusals_explain_port_and_keep_address_private(self):
+        data, why, _ = self.simulate([dict.fromkeys(("ru","de","nl"), 0)] * 2)
+        self.assertIn("RU, DE, NL · соединение отклонено", why)
+        self.assertIn("TCP-порт", why)
+        self.assertNotIn(IP, why)
+        self.assertEqual(len(data), 3)
+
+    def test_two_timeouts_are_distinct_from_connection_refused(self):
+        nodes = ["nl1.node.check-host.net", "nl2.node.check-host.net"]
+        fetch = Mock(side_effect=[
+            {"nodes": {n: {"location": ["nl"]} for n in nodes}},
+            {"ok": 1, "request_id": "job1", "nodes": {nodes[0]: ["nl"]}},
+            {nodes[0]: [{"error": "Connection timed out"}]},
+            {"ok": 1, "request_id": "job2", "nodes": {nodes[1]: ["nl"]}},
+            {nodes[1]: [{"error": "Connection timed out"}]},
+        ])
+        with patch("watch.random.choice", side_effect=lambda values: values[0]):
+            data, why = w.measure(IP, 443, fetch, Mock())
+        self.assertEqual(data, {"NL": (0, None)})
+        self.assertIn("NL · истекло время ожидания", why)
+        self.assertNotIn("отклонено", why)
 
     def test_no_retry_after_success(self):
         data, why, sent = self.simulate([dict.fromkeys(("ru","de","nl"), .0235)])
