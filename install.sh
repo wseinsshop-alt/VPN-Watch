@@ -41,7 +41,7 @@ banner() {
     printf '  %s%s %s%s%s\n' "$accent" '█  █ █▀▀▄ █▄  █' "$second" '   ▄      ▄' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '█  █ █▄▄▀ █ ▀▄█' "$second" ' ▄██▄   ▄██▄' "$reset"
     printf '  %s%s %s%s%s\n' "$accent" '▀▄▄▀ █    █   █' "$second" '▀▀  ▀▄▄▀   ▀▀' "$reset"
-    printf '  %s%s%s   /   %s\n' "$bold" 'VPN-Watch' "$reset" 'Telegram × Globalping'
+    printf '  %s%s%s   /   %s\n' "$bold" 'VPN-Watch' "$reset" 'Telegram × Check-Host'
     printf '  %s%s%s   ·   %s\n' "$second" "$1" "$reset" 'Python 3.10+  ·  SQLite'
   else
     printf '  %s%s%s' "$accent" 'VPN-Watch' "$reset"
@@ -107,7 +107,7 @@ case "$#:${1:-}" in
     next_steps
     exit 0 ;;
   1:--help|1:-h)
-    printf '%s\n' 'VPN-Watch  /  Telegram × Globalping' \
+    printf '%s\n' 'VPN-Watch  /  Telegram × Check-Host' \
       '  sudo bash install.sh               Установка или обновление' \
       '  sudo bash install.sh --configure   Изменить токен и ID' \
       '  bash install.sh --preview          Показать план без установки' \

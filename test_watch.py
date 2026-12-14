@@ -17,16 +17,6 @@ GOOD = {k: (1, 23.5) for k in w.REGIONS}
 BAD = {**GOOD, "RU": (0, None)}
 
 
-def item(country, count=3, status="finished"):
-    return {
-        "probe": {"country": country},
-        "result": {
-            "status": status,
-            "stats": {"total": 3, "rcv": count, "avg": 19.2 if count else None},
-        },
-    }
-
-
 class TestMonitor(unittest.TestCase):
     def setUp(self):
         guard = patch("watch.urlopen", side_effect=AssertionError("network disabled"))
@@ -59,59 +49,6 @@ class TestMonitor(unittest.TestCase):
         for i, sample in enumerate(samples):
             w.record(self.db, self.sid, START + i * 300, sample)
 
-    def test_request_and_polling(self):
-        fetch = Mock(
-            side_effect=[
-                {"id": "abc123"},
-                {"status": "in-progress"},
-                {
-                    "status": "finished",
-                    "results": [item("RU", 0), item("NL", 1), item("DE", 0, "offline")],
-                },
-            ]
-        )
-        data, why = w.measure(IP, 443, fetch, lambda _: None)
-        self.assertEqual(data, {"RU": (0, None), "NL": (1, 19.2)})
-        self.assertFalse(why)
-        req = fetch.call_args_list[0].args[1]
-        self.assertNotIn("limit", req)
-        self.assertEqual(
-            req["measurementOptions"], {"protocol": "TCP", "port": 443, "packets": 3}
-        )
-        self.assertEqual(
-            req["locations"], [{"country": k, "limit": 1} for k in w.REGIONS]
-        )
-        self.assertEqual(fetch.call_count, 3)
-
-    def test_invalid_metrics(self):
-        for stats in (
-            {},
-            {"rcv": True, "total": 3},
-            {"rcv": 1, "total": 1, "avg": float("nan")},
-        ):
-            x = item("DE")
-            x["result"]["stats"] = stats
-            self.assertFalse(w.parse_result({"status": "finished", "results": [x]}))
-
-    def test_partial_results_survive_poll_errors_and_malformed_peers(self):
-        fetch = Mock(side_effect=[
-            {"id": "test"},
-            {"status": "in-progress", "results": [None, item("DE"), item("NL", status="in-progress")]},
-            HTTPError("", 503, "", {}, None), TimeoutError(),
-            {"status": "finished", "results": [item("RU", 0), {"probe": None}]},
-        ])
-        samples, issue = w.measure(IP, 443, fetch, Mock())
-        self.assertEqual(samples, {"DE": (1, 19.2), "RU": (0, None)})
-        self.assertFalse(issue)
-        self.assertTrue(all(c.args == (w.API + "/test",) for c in fetch.call_args_list[1:]))
-
-    def test_incomplete_measurement_keeps_finished_probes(self):
-        part = {"status": "in-progress", "results": [item("RU"), item("DE", status="failed")]}
-        fetch = Mock(side_effect=[{"id": "test"}] + [part] * 6)
-        samples, issue = w.measure(IP, 443, fetch, Mock())
-        self.assertEqual(samples, {"RU": (1, 19.2)})
-        self.assertIn("не завершён", issue)
-
     def test_check_host_contract(self):
         from urllib.parse import parse_qs, urlsplit
         ru, de, nl = (k + "1.node.check-host.net" for k in ("ru", "de", "nl"))
@@ -122,72 +59,110 @@ class TestMonitor(unittest.TestCase):
             {de: [{"time": 0.01232, "address": IP}], nl: None},
             {nl: [{"error": "Connection timed out"}]},
         ])
-        data, why = w.check_host(IP, 8443, {"DE", "NL"}, fetch, Mock())
+        data, why = w.probe_group(IP, 8443, w.choose_nodes(fetch("directory"), {"DE","NL"}), fetch, Mock())
         self.assertEqual(data, {"DE": (1, 12.3), "NL": (0, None)})
         self.assertFalse(why)
         query = parse_qs(urlsplit(fetch.call_args_list[1].args[0]).query)
         self.assertEqual(query, {"host": [IP + ":8443"], "node": [de, nl]})
         fetch.assert_called_with(w.CHECK_HOST + "/check-result/aa11")
 
-    def test_backup_rejects_unknown_failures_or_wrong_address(self):
+    def test_probe_rejects_unknown_failures_or_wrong_address(self):
         for result in (None, [], [None], [{"error": "Network is unreachable"}],
                        [{"time": True, "address": IP}], [{"time": 1, "address": "8.8.4.4"}],
                        [{"time": float("inf"), "address": IP}]):
-            self.assertFalse(w.parse_backup({"node": result}, {"node": "NL"}, IP))
+            self.assertFalse(w.parse_nodes({"node": result}, {"node": "NL"}, IP))
 
-    def test_backup_requires_confirmation_survives_restart_and_can_be_disabled(self):
-        self.bot.action("backup", START)
-        self.assertIn("IP и порт", self.tg.call_args.kwargs["text"])
-        self.bot.action("backup_on:" + self.bot.dialog["backup"], START + 301)
-        self.assertFalse(w.backup_enabled(self.db))
-        self.bot.action("backup", START + 302)
-        confirm = self.tg.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
-        self.bot.action(confirm, START + 303)
-        with closing(w.connect(self.path)) as db:
-            self.assertTrue(w.backup_enabled(db))
-        self.bot.action("backup", START + 304)
-        self.bot.action(confirm, START + 305)
-        self.assertFalse(w.backup_enabled(self.db))
+    def simulate(self, answers):
+        from urllib.parse import parse_qs, urlsplit
+        sent = []
+        directory = {f"{cc}{n}.node.check-host.net": {"location": [cc]}
+                     for cc in ("ru", "de", "nl") for n in (1, 2)}
+        def fetch(url):
+            self.assertTrue(url.startswith(w.CHECK_HOST + "/"))
+            if "/nodes/hosts" in url:
+                return {"nodes": directory}
+            if "/check-tcp?" in url:
+                query = parse_qs(urlsplit(url).query)
+                self.assertEqual(query["host"], [IP + ":443"])
+                nodes = query["node"]
+                sent.append(nodes)
+                return {"ok": 1, "request_id": str(len(sent)),
+                        "nodes": {n: [n[:2]] for n in nodes}}
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            result = {}
+            for n in sent[-1]:
+                value = answer.get(n[:2])
+                result[n] = (None if value is None else [{"time": value, "address": IP}]
+                             if value else [{"error": "Connection refused"}])
+            return result
+        data, why = w.measure(IP, 443, fetch, Mock())
+        return data, why, sent
 
-    def test_no_backup_by_default_and_no_duplicate_checks(self):
-        with patch("watch.measure", return_value=({}, "Globalping HTTP 403")), patch("watch.check_host") as backup:
-            w.run_check(self.db, w.current(self.db, 1), START)
-            backup.assert_not_called()
-        self.assertIn("403", w.current(self.db, 1)["issue"])
+    def test_only_failed_country_is_retried_on_another_node(self):
+        data, why, sent = self.simulate([{"ru": .03, "de": .02, "nl": 0}, {"nl": .015}])
+        self.assertEqual(data["NL"], (1, 15))
+        self.assertIn("второй точки", why)
+        self.assertEqual(len(sent[1]), 1)
+        self.assertNotIn(sent[1][0], sent[0])
+        self.assertTrue(sent[1][0].startswith("nl"))
+
+    def test_two_distinct_negative_results_confirm_failure(self):
+        data, _, sent = self.simulate([{"ru": 0, "de": .0235, "nl": .0235}, {"ru": 0}])
+        self.assertEqual(data, BAD)
+        self.assertTrue(set(sent[0]).isdisjoint(sent[1]))
+
+    def test_no_retry_after_success(self):
+        data, why, sent = self.simulate([dict.fromkeys(("ru","de","nl"), .0235)])
+        self.assertEqual(data, GOOD)
+        self.assertFalse(why)
+        self.assertEqual(len(sent), 1)
+
+    def test_absent_confirmation_is_not_failure(self):
+        with patch("watch.choose_nodes", side_effect=[{"nl1": "NL"}, {}]), \
+                patch("watch.probe_group", return_value=({"NL": (0, None)}, "")):
+            data, issue = w.measure(IP, 443, Mock(return_value={}), Mock())
+        self.assertFalse(data)
+        self.assertIn("подтверждения", issue)
+
+    def test_partial_answers_survive_transient_errors(self):
+        data, _, sent = self.simulate([{"ru": .015}, TimeoutError(), HTTPError("",503,"",{},None),
+                                        {"de": .02, "nl": .03}])
+        self.assertEqual(len(data), 3)
+        self.assertEqual(len(sent), 1)
+
+    def test_no_more_requests_after_limit(self):
+        data, why, sent = self.simulate([{"de": .01}, HTTPError("",429,"",{},None)])
+        self.assertEqual(data, {"DE": (1,10)})
+        self.assertEqual(why, "Лимит Check-Host")
+        self.assertEqual(len(sent), 1)
+
+    def test_second_round_failure_does_not_replace_first_results(self):
+        data, why, _ = self.simulate([{"ru": .01, "de": 0, "nl": .03}, HTTPError("",403,"",{},None)])
+        self.assertEqual(data, {"RU": (1,10), "NL": (1,30)})
+        self.assertIn("403", why)
+
+    def test_management_separate_from_checks(self):
+        self.record(GOOD)
+        self.bot.action("view:1", START)
+        menu = str(self.tg.call_args.kwargs["reply_markup"])
+        self.assertNotIn("remove:1", menu)
+        self.assertIn("manage:1", menu)
+        self.bot.action("manage:1", START)
+        self.assertIn("remove:1", str(self.tg.call_args.kwargs))
+        self.bot.action("day:1", START)
+        self.assertIn("100.0%", self.tg.call_args.kwargs["text"])
+
+    def test_legacy_globalping_pause_does_not_stop_checks(self):
         with self.db:
-            w.put(self.db, "check_host", 1)
-        with patch("watch.measure", return_value=(BAD, "")), patch("watch.check_host") as backup:
-            w.run_check(self.db, w.current(self.db, 1), START)
-            backup.assert_not_called()
-
-    def test_backup_only_fills_gaps_and_respects_failures(self):
-        with self.db:
-            w.put(self.db, "check_host", 1)
-        with patch("watch.measure", return_value=({"RU": (0, None)}, "")), \
-                patch("watch.check_host", return_value=(GOOD, "")) as backup:
-            w.run_check(self.db, w.current(self.db, 1), START)
-        backup.assert_called_once_with(IP, 443, {"DE", "NL"})
-        row = w.current(self.db, 1)
-        self.assertEqual(w.latest(self.db, row), BAD)
-        self.assertIn("Check-Host · DE, NL", row["issue"])
-
-    def test_independent_provider_pauses(self):
-        with self.db:
-            w.put(self.db, "check_host", 1)
-        with patch("watch.measure", return_value=({}, "Лимит Globalping")) as first, \
-                patch("watch.check_host", side_effect=[(GOOD, ""), ({}, "Лимит Check-Host")]), \
-                patch("watch.time.time", side_effect=[START, START + 300]):
-            w.run_check(self.db, w.claim(self.db, START), START)
-            self.assertEqual(w.latest(self.db, w.current(self.db, 1)), GOOD)
-            w.run_check(self.db, w.claim(self.db, START + 300), START + 300)
-            first.assert_called_once()
-            self.assertIsNone(w.claim(self.db, START + 600))
-            self.assertIsNotNone(w.claim(self.db, START + 900))
+            w.put(self.db, "pause", START + 900)
+        self.assertIsNotNone(w.claim(self.db, START))
 
     def test_previous_is_only_a_label_and_report_explains_gap(self):
         self.record(GOOD)
         w.set_report(self.db, 1, 15, START + 10)
-        w.record(self.db, 1, START + 300, {}, "Globalping HTTP 403")
+        w.record(self.db, 1, START + 300, {}, "Check-Host HTTP 403")
         self.bot.action("view:1", START + 301)
         text = self.tg.call_args.kwargs["text"]
         self.assertIn("Прошлые результаты", text)
@@ -242,7 +217,7 @@ class TestMonitor(unittest.TestCase):
     def test_no_russian_probe(self):
         gap = {"DE": (1, 30)}
         self.record(gap, gap, gap)
-        self.assertIn("без данных от точки", self.alerts()[0])
+        self.assertIn("без данных от точек", self.alerts()[0])
         self.assertNotIn("🔴", self.alerts()[0])
 
     def test_restart_keeps_streak(self):
@@ -377,7 +352,7 @@ class TestMonitor(unittest.TestCase):
         with self.db:
             w.put(self.db, "period", 0)
         self.bot.settings()
-        self.assertIn("минутах · 5", self.tg.call_args.kwargs["text"])
+        self.assertIn("каждые 5 мин", self.tg.call_args.kwargs["text"])
 
     def test_send_throttle_survives_restart(self):
         import io

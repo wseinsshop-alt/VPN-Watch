@@ -63,6 +63,7 @@ class Telegram:
 def keyboard(rows):
     colors = {
         "add": "primary",
+        "view": "primary",
         "now": "primary",
         "accept": "success",
         "delete": "danger",
@@ -85,7 +86,7 @@ def formatted(text):
     return ("<b>" + html.escape(title) + "</b>\n" + html.escape(rest)).rstrip()
 
 
-HOME = [("‹ Обзор", "home")]
+HOME = [("‹ Мои серверы", "home")]
 
 
 class Bot:
@@ -162,130 +163,89 @@ class Bot:
             with self.db:
                 self.db.execute("DELETE FROM outbox WHERE id=?", (alert["id"],))
 
-    def pauses(self):
-        lines = []
-        for key, name in (("pause", "Globalping"), ("backup_pause", "Check-Host")):
-            until = w.setting(self.db, key)
-            if until > time.time() and (key == "pause" or w.backup_enabled(self.db)):
-                lines.append(f"⏳ Лимит {name} до {w.stamp(until)} МСК")
-        return lines
+    def timing(self):
+        paused = w.setting(self.db, "backup_pause")
+        if paused > time.time():
+            return f"⏳ Лимит Check-Host до {w.stamp(paused)} МСК"
+        return ""
 
     def overview(self):
         rows = self.db.execute("SELECT * FROM servers ORDER BY id").fetchall()
         period = w.setting(self.db, "period", 5)
-        lines = [
-            "📡  VPN WATCH    /    Обзор",
-            f"🇷🇺   🇩🇪   🇳🇱      TCP  ·  каждые {period} мин.",
-        ]
+        lines = ["Мои серверы", f"Check-Host  ·  каждые {period} мин  ·  МСК"]
         controls = []
-        counts = {"ok": 0, "bad": 0, "unknown": 0}
+        if not rows:
+            lines += ["", "Добавь свой сервер, чтобы увидеть задержку из России, Германии и Нидерландов.",
+                      "", "Понадобятся только публичный IP и порт. Не отправляй VPN-ключи."]
         for row in rows:
             samples = w.latest(self.db, row)
-            icon = w.status(samples).split()[0]
-            if time.time() - row["last"] > period * 60 + 180:
-                icon = "⚪"
-            category = (
-                "ok" if icon == "🟢" else "bad" if icon in ("🟠", "🔴") else "unknown"
-            )
-            counts[category] += 1
-            suffix = "  🔕" if row["muted"] else ""
-            controls.append([(f"{icon}   {row['name']}{suffix}", f"view:{row['id']}")])
-        if rows:
-            lines += [
-                "",
-                f"🟢  {counts['ok']}   ·   Все точки отвечают",
-                f"🟠  {counts['bad']}   ·   Есть пропуски",
-                f"⚪  {counts['unknown']}   ·   Не хватает данных",
-                "",
-                "Выбери сервер, чтобы увидеть задержку и историю.",
-            ]
-        else:
-            lines += [
-                "",
-                "Добавь первый сервер. Достаточно IP и номера TCP-порта из Happ.",
-                "",
-                "Не присылай ключи или ссылку VLESS.",
-            ]
-        lines.extend(self.pauses())
+            label = w.status(samples)
+            if not row["last"]:
+                label = "⏳ Первая проверка в очереди"
+            elif (time.time() - row["last"] > period * 60 + 180
+                  or row["last"] < w.setting(self.db, "check_host_v2")):
+                label = "⚪ Результат устарел"
+            icon, info = label.split(" ", 1)
+            name = row["name"] + ("  🔕" if row["muted"] else "")
+            when = w.stamp(row["last"]) if row["last"] else ""
+            lines.extend(["", f"{icon}  {name}    {when}".rstrip(), info])
+            controls.append([(f"{icon}  {name}  ›", f"view:{row['id']}")])
+        if self.timing():
+            lines.extend(["", self.timing()])
         if len(rows) < w.MAX_SERVERS:
             controls.append([("＋ Добавить сервер", "add")])
-        controls += [
-            [("↻ Обновить экран", "home"), ("⚙ Настройки", "settings")],
-            [("Как читать результаты", "help")],
-        ]
+        controls += [[("Настройки", "settings"), ("Как это работает", "help")],
+                     [("↻ Обновить список", "home")]]
         self.screen("\n".join(lines), controls)
 
     def card(self, row, note=""):
         sid = row["id"]
         samples = w.latest(self.db, row)
-        lines = [f"📡  {row['name']}    /    TCP {row['port']}", ""]
+        lines = [row["name"] + f"  ·  TCP {row['port']}"]
         if note:
-            lines.append(note)
+            lines.extend(["", note])
         if row["last"]:
-            lines += [
-                w.status(samples),
-                w.stamp(row["last"]) + " МСК",
-                "",
-                w.details(samples),
-            ]
-            if row["issue"]:
+            old = time.time() - row["last"] > w.setting(self.db, "period", 5) * 60 + 180
+            legacy = row["last"] < w.setting(self.db, "check_host_v2")
+            lines += ["", "⚪ Результат устарел" if old or legacy else w.status(samples),
+                      f"Последняя проверка · {w.stamp(row['last'])} МСК", "", w.details(samples)]
+            if row["issue"] and not legacy:
                 lines.append(row["issue"])
             past = w.previous(self.db, sid, samples)
             if past:
                 lines.append(past)
-            if time.time() - row["last"] > w.setting(self.db, "period", 5) * 60 + 180:
-                lines.append("\n⚪ Это прошлый замер. Свежих данных нет.")
         else:
-            lines.append("Первый замер в очереди.")
+            lines.extend(["", "⏳ Первая проверка в очереди"])
         if row["manual"]:
             lines.append("Результат придёт отдельным сообщением.")
-        lines.extend(self.pauses())
+        if self.timing():
+            lines.append(self.timing())
         schedule = w.report(self.db, sid)
-        interval = w.REPORTS[schedule["minutes"] if schedule else 0]
+        interval = w.REPORTS.get(schedule["minutes"] if schedule else 0, "Выкл.")
         if schedule:
-            lines.append("\n📬 Следующий отчёт · " + w.stamp(schedule["due"]) + " МСК")
+            lines.append("\nСледующий отчёт · " + w.stamp(schedule["due"]) + " МСК")
         controls = [
             [("Проверить сейчас", f"now:{sid}"), ("↻ Обновить", f"view:{sid}")],
-            [(f"📬 Интервал отчётов · {interval}", f"reports:{sid}")],
-            [
-                ("График", f"chart:{sid}"),
-                ("🔔 Включить" if row["muted"] else "🔕 Отключить", f"mute:{sid}"),
-            ],
-            [("Переименовать", f"rename:{sid}"), ("Удалить", f"remove:{sid}")],
-            HOME,
+            [("За 24 часа", f"day:{sid}"), ("График", f"chart:{sid}")],
+            [(f"Отчёты · {interval}", f"reports:{sid}"),
+             ("Тревоги · " + ("выкл" if row["muted"] else "вкл"), f"mute:{sid}")],
+            [("Управление сервером", f"manage:{sid}")], HOME,
         ]
-        if row["last"] and len(samples) < len(w.REGIONS) and not w.backup_enabled(self.db):
-            controls.insert(1, [("Резерв Check-Host", "backup")])
         self.screen("\n".join(lines), controls)
 
     def settings(self):
         minutes = w.setting(self.db, "period", 5)
         daily = w.setting(self.db, "digest")
-        backup = w.backup_enabled(self.db)
         queued = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
-        servers = self.db.execute("SELECT count(*) FROM servers").fetchone()[0]
-        used = (
-            3
-            * self.db.execute(
-                "SELECT count(*) FROM budget WHERE ts>?", (time.time() - 3600,)
-            ).fetchone()[0]
-        )
         self.screen(
-            f"⚙  Настройки\n\nИнтервал в минутах · {minutes}\n"
-            f"По расписанию до {servers * 3 * 60 // minutes} тестов в час.\n"
-            f"Локальный счётчик за час · {used} из {w.BUDGET}\n"
-            "Резерв заполняет пропуски в результатах Globalping.\n\n"
-            f"Уведомлений в очереди · {queued}\n"
-            "Тревога после трёх пропусков подряд в одной стране. Время московское.",
-            [
-                [
-                    (("✓ " if i == minutes else "") + str(i), f"period:{i}")
-                    for i in w.INTERVALS
-                ],
-                [("Отчёт в 20:00  ·  " + ("вкл" if daily else "выкл"), "digest")],
-                [("Резерв Check-Host · " + ("вкл" if backup else "выкл"), "backup")],
-                HOME,
-            ],
+            "Настройки\n\n"
+            f"Проверять каждые {minutes} мин\n"
+            "Выбери интервал в минутах для всех серверов.\n\n"
+            "Check-Host перепроверяет сбой с другой точки. Тревога придёт после "
+            "трёх подтверждённых сбоев подряд в одной стране.\n\n"
+            f"Уведомлений в очереди · {queued}",
+            [[(("✓ " if i == minutes else "") + str(i), f"period:{i}") for i in w.INTERVALS],
+             [("Сводка в 20:00 МСК · " + ("вкл" if daily else "выкл"), "digest")], HOME],
         )
 
     def handle(self, update):
@@ -316,6 +276,8 @@ class Bot:
             return self.action(call.get("data", ""), now)
         self.last = None
         text = msg.get("text", "").strip()
+        if text in ("/settings", "/help"):
+            return self.action(text[1:], now)
         if text in ("/start", "/status", "/cancel") or not self.dialog:
             self.dialog = None
             return self.overview()
@@ -330,7 +292,7 @@ class Bot:
                 )
             self.dialog = None
             return self.overview()
-        if "delete" in state or "backup" in state:
+        if "delete" in state:
             self.dialog = None
             return self.overview()
         if "name" not in state:
@@ -359,24 +321,15 @@ class Bot:
 
     def confirm(self):
         d = self.dialog
-        providers = "Globalping и Check-Host" if w.backup_enabled(self.db) else "Globalping"
         self.screen(
             f"3 / 3  ·  {d['name']}\n\n{d['ip']}  ·  TCP {d['port']}\n\n"
-            f"{providers} и внешние точки получат IP и порт. Считай эти сведения публичными. "
+            "Check-Host и его точки получат IP и порт. Отчёт может быть публичным. "
             "Добавляй только свой сервер или сервер с разрешением владельца.",
             [[("Мой сервер · начать замеры", "accept:" + d["nonce"])], HOME],
         )
 
     def action(self, data, now):
         cmd, *args = data.split(":")
-        if cmd == "backup_on":
-            d, self.dialog = self.dialog, None
-            if not d or args != [d.get("backup")] or now >= d["expires"]:
-                return self.settings()
-            with self.db:
-                w.put(self.db, "check_host", 1)
-            WAKE.set()
-            return self.settings()
         if cmd == "accept":
             d = self.dialog
             if not d or args != [d.get("nonce")] or "ip" not in d:
@@ -396,20 +349,6 @@ class Bot:
             self.dialog = None
             return self.overview()
         self.dialog = None
-        if cmd == "backup":
-            if w.backup_enabled(self.db):
-                with self.db:
-                    w.put(self.db, "check_host", 0)
-                return self.settings()
-            nonce = secrets.token_hex(8)
-            self.dialog = {"backup": nonce, "expires": now + 300}
-            return self.screen(
-                "Резерв Check-Host\n\nЕсли у Globalping нет результата, бот запросит "
-                "TCP-проверку из пропущенных стран. Подключение без ключа и оплаты.\n\n"
-                "Это касается всех текущих и новых серверов. Check-Host и его точки "
-                "получат IP и порт. Отчёт по ссылке может быть публичным.",
-                [[("Включить резерв", "backup_on:" + nonce)], [("‹ Настройки", "settings")]],
-            )
         if cmd == "add":
             self.dialog = {"expires": now + 300, "nonce": secrets.token_hex(8)}
             return self.screen(
@@ -419,12 +358,15 @@ class Bot:
             )
         if cmd == "help":
             return self.screen(
-                "📡  Как читать результаты\n\n🟢 Есть TCP-ответ со всех трёх точек.\n"
-                "🟡 Часть точек не дала данных.\n🟠 Есть пропуски TCP-ответа.\n🔴 Нет ответа со всех трёх точек.\n"
-                "⚪ Нет замера или данные устарели.\n\n"
-                "Если ответ пропал только из России, возможна проблема на маршруте. "
-                "Это не доказательство блокировки. Точка Globalping может отличаться от твоего провайдера. "
-                "Вход VLESS и работа туннеля не проверяются.",
+                "Как читать проверку\n\n"
+                "🟢 Порт отвечает из всех стран.\n"
+                "🟡 Есть ответы, но часть результатов не подтверждена.\n"
+                "🟠 Две точки в одной стране не подключились.\n"
+                "🔴 Связи нет с двух точек в каждой стране.\n"
+                "⚪ Нет свежих результатов.\n\n"
+                "Задержка измеряется от точки Check-Host, не от твоего устройства. "
+                "VPN может работать у тебя даже при сбое в отдельной стране.\n\n"
+                "«Проверить сейчас» запускает замер. «Обновить» показывает сохранённые результаты.",
                 [HOME],
             )
         if cmd in ("settings", "period", "digest"):
@@ -446,6 +388,15 @@ class Bot:
         if not row:
             return self.overview()
         back = [[("‹ " + row["name"], f"view:{sid}")]]
+        if cmd == "day":
+            return self.screen(row["name"] + "  ·  за 24 часа\n\n" +
+                               w.summary(self.db, sid, now - 86400) +
+                               "\n\nВ проценты входят только подтверждённые результаты.", back)
+        if cmd == "manage":
+            return self.screen(row["name"] + "\n\nЗдесь можно изменить название или убрать "
+                               "сервер из мониторинга. Это не затронет сам VPS.",
+                               [[("Переименовать", f"rename:{sid}")],
+                                [("Убрать из мониторинга", f"remove:{sid}")], *back])
         if cmd == "rename":
             self.dialog = {"rename": sid, "expires": now + 300}
             return self.screen(
@@ -489,13 +440,15 @@ class Bot:
         if cmd == "mute":
             with self.db:
                 self.db.execute("UPDATE servers SET muted=1-muted WHERE id=?", (sid,))
+            return self.card(w.current(self.db, sid), "Тревоги включены." if row["muted"] else "Тревоги отключены.")
         if cmd == "now":
             if not w.available(self.db, now):
                 return self.card(row, "Ручной замер временно недоступен.")
-            if row["manual"] or now - row["last"] < 120:
-                return self.card(
-                    row, "Замер уже в очереди или прошло меньше двух минут."
-                )
+            if row["manual"]:
+                return self.card(row, "Проверка уже в очереди.")
+            if now - row["last"] < 120:
+                wait = 120 - (now - row["last"])
+                return self.card(row, f"Следующая ручная проверка через {wait} с.")
             with self.db:
                 self.db.execute("UPDATE servers SET manual=1,due=0 WHERE id=?", (sid,))
             WAKE.set()
@@ -548,11 +501,10 @@ def run():
     path = DATA / "watch.db"
     db = w.connect(path)
     if args.add:
-        providers = "Globalping и Check-Host" if w.backup_enabled(db) else "Globalping"
-        print(f"Публичный IP и порт будут переданы в {providers}. Только собственные серверы.")
+        print("Публичный IP и порт будут переданы в Check-Host. Только собственные серверы.")
         name = input("Название > ")
         ip, port = w.endpoint(input("IP и TCP-порт через пробел > "))
-        if input(f"Подтверждаю отправку в {providers} (да) > ").strip().lower() == "да":
+        if input("Подтверждаю отправку в Check-Host (да) > ").strip().lower() == "да":
             w.add(db, name, ip, port)
             print("Добавлено.")
         return
@@ -576,8 +528,10 @@ def run():
         tg(
             "setMyCommands",
             commands=[
-                {"command": "start", "description": "Обзор серверов"},
+                {"command": "start", "description": "Мои серверы"},
                 {"command": "status", "description": "Последние измерения"},
+                {"command": "settings", "description": "Настройки проверок"},
+                {"command": "help", "description": "Что значат результаты"},
                 {"command": "cancel", "description": "Отменить ввод"},
             ],
         )
@@ -589,10 +543,16 @@ def run():
         LOG.warning("Команды недоступны, Telegram HTTP %s", exc.code)
     except SERVICE_ERRORS:
         LOG.warning("Не удалось обновить команды Telegram.")
+    # Fresh provider results after upgrading. Preserve history and existing schedules.
+    if not w.setting(db, "check_host_v2"):
+        with db:
+            db.execute("UPDATE servers SET due=min(due, last+120)")
+            w.put(db, "check_host_v2", int(time.time()))
     thread = threading.Thread(target=scheduler, args=(path,), daemon=True)
     thread.start()
     offset = w.setting(db, "offset")
-    print("VPN-Watch запущен. Откройте /start в личном чате.", flush=True)
+    count = db.execute("SELECT COUNT(*) FROM servers").fetchone()[0]
+    print(f"VPN-Watch 2.0 · Check-Host · серверов {count} · бот запущен. Откройте /start.", flush=True)
     try:
         while not STOP.is_set():
             try:

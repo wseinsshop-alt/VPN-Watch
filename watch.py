@@ -15,7 +15,6 @@ from urllib.request import Request, urlopen
 
 REGIONS = {"RU": "🇷🇺 Россия", "DE": "🇩🇪 Германия", "NL": "🇳🇱 Нидерланды"}
 MSK = timezone(timedelta(hours=3))
-API = "https://api.globalping.io/v1/measurements"
 CHECK_HOST = "https://check-host.net"
 NETWORK_ERRORS = (OSError, http.client.HTTPException, ValueError, OverflowError)
 INTERVALS = (5, 10, 15, 30, 60)
@@ -32,7 +31,7 @@ def request(url, data=None, timeout=12):
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "User-Agent": "VPN-Watch/1.0 (https://github.com/wseinsshop-alt/VPN-Watch)",
+        "User-Agent": "VPN-Watch/2.0 (https://github.com/wseinsshop-alt/VPN-Watch)",
     }
     with urlopen(
         Request(url, data=payload, headers=headers), timeout=timeout
@@ -62,36 +61,6 @@ def endpoint(value):
     ):
         raise ValueError("Нужен публичный адрес и порт 1–65535.")
     return str(addr), port
-
-
-def parse_result(data):
-    """Missing probes, bad metrics and provider failures are not server outages."""
-    samples = {}
-    if data.get("status") not in ("finished", "in-progress") or not isinstance(data.get("results"), list):
-        return samples
-    for item in data["results"]:
-        if not isinstance(item, dict) or not isinstance(item.get("probe"), dict):
-            continue
-        country = item["probe"].get("country")
-        result = item.get("result") or {}
-        if not isinstance(country, str) or country not in REGIONS or not isinstance(result, dict):
-            continue
-        stats = result.get("stats")
-        if result.get("status") != "finished" or not isinstance(stats, dict):
-            continue
-        total, rcv, avg = stats.get("total"), stats.get("rcv"), stats.get("avg")
-        if (
-            type(total) is not int
-            or type(rcv) is not int
-            or not 0 <= rcv <= total
-            or total <= 0
-        ):
-            continue
-        if not rcv:
-            samples[country] = (0, None)
-        elif type(avg) in (int, float) and 0 <= avg <= sys.float_info.max:
-            samples[country] = (1, round(avg, 1))
-    return samples
 
 
 def poll(url, provider, parse, done, fetch, sleep):
@@ -129,32 +98,7 @@ def valid_id(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", value)
 
 
-def measure(ip, port, fetch=request, sleep=time.sleep):
-    ip, port = endpoint(f"{ip} {port}")
-    body = {
-        "type": "ping",
-        "target": ip,
-        "timeout": 12,
-        "locations": [{"country": k, "limit": 1} for k in REGIONS],
-        "measurementOptions": {"protocol": "TCP", "port": port, "packets": 3},
-    }
-    try:
-        job = fetch(API, body)
-        if not isinstance(job, dict) or not valid_id(job.get("id")):
-            return {}, "Globalping · нет ID замера"
-        return poll(API + "/" + job["id"], "Globalping", parse_result,
-                    lambda data, samples: data.get("status") == "finished" or len(samples) == len(REGIONS),
-                    fetch, sleep)
-    except HTTPError as exc:
-        return (
-            {},
-            "Лимит Globalping" if exc.code == 429 else f"Globalping HTTP {exc.code}",
-        )
-    except NETWORK_ERRORS:
-        return {}, "Нет ответа от Globalping"
-
-
-def backup_nodes(directory, missing):
+def choose_nodes(directory, missing, exclude=()):
     choices = {k: [] for k in REGIONS if k in missing}
     nodes = directory.get("nodes") if isinstance(directory, dict) else None
     if isinstance(nodes, dict):
@@ -163,12 +107,12 @@ def backup_nodes(directory, missing):
             if not isinstance(loc, list) or not loc or not isinstance(loc[0], str):
                 continue
             country = loc[0].upper()
-            if country in choices and re.fullmatch(r"[a-z0-9-]+\.node\.check-host\.net", name):
+            if country in choices and name not in exclude and re.fullmatch(r"[a-z0-9-]+\.node\.check-host\.net", name):
                 choices[country].append(name)
     return {random.choice(names): country for country, names in choices.items() if names}
 
 
-def parse_backup(data, selected, ip):
+def parse_nodes(data, selected, ip):
     samples = {}
     for node, country in selected.items():
         results = data.get(node)
@@ -192,12 +136,8 @@ def parse_backup(data, selected, ip):
     return samples
 
 
-def check_host(ip, port, missing, fetch=request, sleep=time.sleep):
-    ip, port = endpoint(f"{ip} {port}")
+def probe_group(ip, port, nodes, fetch, sleep):
     try:
-        nodes = backup_nodes(fetch(CHECK_HOST + "/nodes/hosts"), missing)
-        if not nodes:
-            return {}, "Check-Host · нет доступных точек"
         host = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         query = urlencode({"host": host, "node": list(nodes)}, doseq=True)
         job = fetch(CHECK_HOST + "/check-tcp?" + query)
@@ -212,13 +152,45 @@ def check_host(ip, port, missing, fetch=request, sleep=time.sleep):
         if not selected:
             return {}, "Check-Host · нет запрошенных точек"
         return poll(CHECK_HOST + "/check-result/" + job["request_id"], "Check-Host",
-                    lambda data: parse_backup(data, selected, ip),
+                    lambda data: parse_nodes(data, selected, ip),
                     lambda data, samples: all(k in samples for k in selected.values())
                     or all(data.get(k) is not None for k in selected), fetch, sleep)
     except HTTPError as exc:
         return {}, "Лимит Check-Host" if exc.code == 429 else f"Check-Host HTTP {exc.code}"
     except NETWORK_ERRORS:
         return {}, "Нет ответа от Check-Host"
+
+
+def measure(ip, port, fetch=request, sleep=time.sleep):
+    """Only two distinct negative probes can confirm regional unavailability."""
+    ip, port = endpoint(f"{ip} {port}")
+    try:
+        directory = fetch(CHECK_HOST + "/nodes/hosts")
+    except HTTPError as exc:
+        return {}, "Лимит Check-Host" if exc.code == 429 else f"Check-Host HTTP {exc.code}"
+    except NETWORK_ERRORS:
+        return {}, "Не удалось получить список точек Check-Host"
+    nodes = choose_nodes(directory, REGIONS)
+    if not nodes:
+        return {}, "Check-Host не предоставил точки для выбранных стран."
+    first, issue = probe_group(ip, port, nodes, fetch, sleep)
+    samples = {k: v for k, v in first.items() if v[0]}
+    other = choose_nodes(directory, REGIONS.keys() - samples.keys(), exclude=nodes)
+    notes = []
+    # Never resubmit after an ambiguous connection failure or rate limit.
+    if other and (not issue or "нет результатов от точек" in issue or "не завершён" in issue):
+        second, issue = probe_group(ip, port, other, fetch, sleep)
+        for country, result in second.items():
+            if result[0]:
+                samples[country] = result
+                notes.append(REGIONS[country] + " · ответ со второй точки")
+            elif first.get(country) == (0, None):
+                samples[country] = (0, None)
+    if issue:
+        notes.append(issue)
+    elif len(samples) < len(REGIONS):
+        notes.append("По части стран нет подтверждения. Сбоем сервера это не считается.")
+    return samples, "\n".join(notes)
 
 
 def connect(path):
@@ -302,26 +274,22 @@ def latest(db, server):
 
 def status(samples):
     if not samples:
-        return "⚪ Нет данных"
-    bad = [k for k, (ok, _) in samples.items() if not ok]
+        return "⚪ Нет свежих результатов"
+    bad = [REGIONS[k].split(" ", 1)[1] for k, (ok, _) in samples.items() if not ok]
     if len(bad) == len(REGIONS):
-        return "🔴 Нет ответа со всех точек"
-    if bad == ["RU"] and any(samples.get(k, (0,))[0] for k in ("DE", "NL")):
-        return "🟠 Из РФ нет ответа, из Европы есть"
+        return "🔴 Нет соединения из трёх стран"
     if bad:
-        return (
-            "🟠 Нет ответа из части точек"
-            if len(bad) < len(samples)
-            else "🟠 Нет ответа, данные неполные"
-        )
-    return "🟢 TCP отвечает" if len(samples) == len(REGIONS) else "🟡 Данные неполные"
+        return "🟠 Не удалось подключиться · " + ", ".join(bad)
+    if len(samples) < len(REGIONS):
+        return f"🟡 Данные неполные · отвечают {len(samples)}/3"
+    return "🟢 Порт доступен из трёх стран"
 
 
 def details(samples):
     lines = []
     for key, label in REGIONS.items():
         ok, ms = samples.get(key, (None, None))
-        result = "нет данных" if ok is None else (f"{ms:g} мс" if ok else "нет ответа")
+        result = "нет замера" if ok is None else (f"{ms:g} мс" if ok else "нет связи с двух точек")
         lines.append(f"{label}  ·  {result}")
     return "\n".join(lines)
 
@@ -342,39 +310,16 @@ def previous(db, sid, samples):
     return "\nПрошлые результаты\n" + "\n".join(lines) if lines else ""
 
 
-def backup_enabled(db):
-    return setting(db, "check_host") == 1
-
-
 def available(db, ts):
-    return setting(db, "pause") <= ts or (backup_enabled(db) and setting(db, "backup_pause") <= ts)
+    return setting(db, "backup_pause") <= ts
 
 
 def run_check(db, row, ts):
-    ip, port = row["ip"], row["port"]
-    if setting(db, "pause") > ts:
-        samples, primary = {}, "Globalping на паузе"
-    else:
-        samples, primary = measure(ip, port)
-    missing = REGIONS.keys() - samples.keys()
-    notes = [primary] if primary else []
-    if missing and backup_enabled(db):
-        if setting(db, "backup_pause") > ts:
-            notes.append("Check-Host на паузе")
-        else:
-            extra, backup_issue = check_host(ip, port, missing)
-            filled = [k for k in REGIONS if k in missing and k in extra]
-            if filled:
-                samples.update({k: extra[k] for k in filled})
-                notes.append("Резерв Check-Host · " + ", ".join(filled))
-            if backup_issue:
-                notes.append(backup_issue)
-    if len(samples) < len(REGIONS):
-        absent = ", ".join(k for k in REGIONS if k not in samples)
-        notes.append("Нет результата от точек · " + absent)
-        if not backup_enabled(db):
-            notes.append("В настройках можно включить резерв Check-Host.")
-    record(db, row["id"], int(time.time()), samples, "\n".join(notes))
+    samples, issue = measure(row["ip"], row["port"])
+    record(db, row["id"], int(time.time()), samples, issue)
+    result = " ".join(f"{key}=" + ("?" if key not in samples else
+                      "ok" if samples[key][0] else "failed") for key in REGIONS)
+    print(f"Check-Host · {result}" + (f" · {issue}" if issue else ""), flush=True)
 
 
 def record(db, sid, ts, samples, issue=""):
@@ -393,7 +338,7 @@ def record(db, sid, ts, samples, issue=""):
             ).fetchone()
             missed = gap[0] if gap else 0
             if ok is None and samples and missed == 2:
-                notes.append(f"⚪ {label} · три замера без данных от точки")
+                notes.append(f"⚪ {label} · три замера без данных от точек")
             if ok is not None and missed >= 3 and row["missing"] < 3:
                 notes.append(f"📡 {label} · точка снова передаёт данные")
             db.execute(
@@ -431,21 +376,19 @@ def record(db, sid, ts, samples, issue=""):
             )
         missing = 0 if samples else row["missing"] + 1
         if missing == 3:
-            notes.append("⚪ Три замера без данных. Проверь доступ к сервисам измерений.")
+            notes.append("⚪ Три замера без данных. Проверь доступ к Check-Host.")
         if samples and row["missing"] >= 3:
             notes.append("📡 Измерения снова поступают.")
-        for key, name in (("pause", "Globalping"), ("backup_pause", "Check-Host")):
-            limit = "Лимит " + name
-            if limit in issue.splitlines():
-                put(db, key, ts + 900)
-                if limit not in row["issue"]:
-                    notes.append(f"⏳ Пауза {name} на 15 минут.")
+        if "Лимит Check-Host" in issue.splitlines():
+            put(db, "backup_pause", ts + 900)
+            if "Лимит Check-Host" not in row["issue"]:
+                notes.append("⏳ Пауза Check-Host на 15 минут.")
         db.execute(
             "UPDATE servers SET last=?,due=?,issue=?,missing=?,manual=0 WHERE id=?",
             (ts, ts + setting(db, "period", 5) * 60, issue, missing, sid),
         )
         if row["manual"] or (notes and not row["muted"]):
-            title = "📡 " + row["name"] + "  ·  " + stamp(ts) + " МСК"
+            title = row["name"] + "  ·  " + stamp(ts) + " МСК"
             body = "\n".join(
                 [
                     title,
@@ -462,7 +405,7 @@ def record(db, sid, ts, samples, issue=""):
 
 
 def claim(db, ts):
-    """Only one background worker. Reserve three tests before a request, even on failure."""
+    """Reserve three regional checks per cycle. Each can include a second probe."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM budget WHERE ts<=?", (ts - 3600,))
