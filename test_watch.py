@@ -383,8 +383,65 @@ class TestMonitor(unittest.TestCase):
             )
         self.assertIsNone(w.current(self.db, 2))
         nonce = self.bot.dialog["nonce"]
-        self.bot.action("accept:" + nonce, START)
+        self.bot.action("accept:" + nonce, int(time.time()))
         self.assertIsNotNone(w.current(self.db, 2))
+
+    def test_change_keeps_old_samples_and_schedule_out_of_new_results(self):
+        self.record(BAD, BAD, BAD)
+        w.set_report(self.db, 1, 60, START)
+        old = w.current(self.db, 1)
+        w.change_endpoint(self.db, 1, IP, 8443, START+700, notify=False)
+        self.assertEqual(w.report(self.db, 1)["due"], START+3600)
+        self.assertIsNone(w.claim(self.db, START+699))
+        self.assertEqual(w.claim(self.db, START+700)["port"], 8443)
+        self.assertIn("проверок не было", w.summary(self.db, 1, START))
+        self.assertFalse(w.previous(self.db, 1, {}))
+        self.assertNotIn("×", w.chart(self.db, 1))
+        with patch("watch.measure", return_value=(BAD, "")):
+            w.run_check(self.db, old, START+701)
+        self.assertEqual(w.current(self.db, 1)["last"], 0)
+        w.record(self.db, 1, START+710, GOOD)
+        self.assertEqual(w.summary(self.db, 1, START).count("100.0%"), 3)
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn("Архив · TCP 443", self.alerts()[0])
+        self.bot.action("archive:1", START+720)
+        self.assertIn("TCP 443", self.tg.call_args.kwargs["text"])
+        self.assertIn("0 из 3", self.tg.call_args.kwargs["text"])
+        with closing(w.connect(self.path)) as db:
+            self.assertEqual(w.current(db, 1)["port"], 8443)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 12)
+            self.assertEqual(w.past_endpoint(db, 1)["port"], 443)
+
+    def test_edit_duplicate_or_invalid_never_changes_target(self):
+        w.add(self.db, "Other", "8.8.4.4", 8443)
+        for ip in ("127.0.0.1", "8.8.4.4", IP):
+            with self.assertRaises(ValueError):
+                w.change_endpoint(self.db, 1, ip, 443, START)
+        self.assertIsNone(w.past_endpoint(self.db, 1))
+        self.assertEqual(w.current(self.db, 1)["ip"], IP)
+
+    def test_endpoint_edit_waits_for_confirmation(self):
+        now = int(time.time())
+        self.bot.action("endpoint:1", now)
+        self.bot.handle({"message":{"chat":{"type":"private", "id":55},
+                                    "from":{"id":55}, "text":IP+":8443"}})
+        self.assertEqual(w.current(self.db, 1)["port"], 443)
+        confirm = "accept:" + self.bot.dialog["nonce"]
+        self.bot.action(confirm, now+1)
+        self.assertEqual(w.current(self.db, 1)["port"], 8443)
+        self.bot.action(confirm, now+2)
+        self.assertEqual(w.past_endpoint(self.db, 1)["port"], 443)
+
+    def test_archive_multiple_changes(self):
+        self.record(GOOD)
+        w.change_endpoint(self.db, 1, IP, 8443, START+5)
+        w.record(self.db, 1, START+6, BAD)
+        w.change_endpoint(self.db, 1, IP, 443, START+10)
+        self.bot.action("archive:1", START+11)
+        self.assertIn("0 из 1", self.tg.call_args.kwargs["text"])
+        self.bot.action(f"archive:1:{START+10}", START+11)
+        self.assertEqual(self.tg.call_args.kwargs["text"].count("100.0%"), 3)
+        self.assertIn("проверок не было", w.summary(self.db, 1, START))
 
     def test_delete_while_measuring(self):
         self.bot.action("remove:1", START)

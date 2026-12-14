@@ -226,6 +226,12 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS samples(
       sid INTEGER REFERENCES servers ON DELETE CASCADE, ts INTEGER, country TEXT,
       ok INTEGER, ms REAL, PRIMARY KEY(sid,ts,country));
+    CREATE TABLE IF NOT EXISTS endpoint_history(
+      sid INTEGER REFERENCES servers ON DELETE CASCADE, until_ts INTEGER NOT NULL,
+      ip TEXT NOT NULL, port INTEGER NOT NULL, PRIMARY KEY(sid,until_ts));
+    CREATE VIEW IF NOT EXISTS active_samples AS
+      SELECT * FROM samples AS s WHERE s.ts >= coalesce(
+        (SELECT max(h.until_ts) FROM endpoint_history h WHERE h.sid=s.sid), 0);
     CREATE TABLE IF NOT EXISTS health(
       sid INTEGER REFERENCES servers ON DELETE CASCADE, country TEXT,
       failures INTEGER DEFAULT 0, first INTEGER DEFAULT 0, opened INTEGER DEFAULT 0,
@@ -281,6 +287,39 @@ def current(db, sid):
     return db.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
 
 
+def change_endpoint(db, sid, ip, port, now, notify=True):
+    """Keep the original samples in place and start a fresh reporting period."""
+    ip, port = endpoint(f"{ip} {port}")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = current(db, sid)
+        if not row:
+            raise ValueError("Сервер уже удалён.")
+        if (row["ip"], row["port"]) == (ip, port):
+            raise ValueError("Этот адрес и порт уже используются.")
+        if db.execute("SELECT 1 FROM servers WHERE ip=? AND id<>?", (ip, sid)).fetchone():
+            raise ValueError("Этот IP уже используется для другого сервера.")
+        boundary = max(int(now), row["last"] + 1)
+        last_change = db.execute("SELECT max(until_ts) FROM endpoint_history WHERE sid=?", (sid,)).fetchone()[0]
+        if last_change and last_change >= boundary:
+            raise ValueError("Повтори изменение через несколько секунд.")
+        db.execute("INSERT INTO endpoint_history VALUES(?,?,?,?)",
+                   (sid, boundary, row["ip"], row["port"]))
+        db.execute("UPDATE servers SET ip=?,port=?,last=0,due=?,manual=?,missing=0,issue='' WHERE id=?",
+                   (ip, port, boundary, int(notify), sid))
+        db.execute("UPDATE health SET failures=0,first=0,opened=0 WHERE sid=?", (sid,))
+        db.execute("UPDATE gaps SET amount=0 WHERE sid=?", (sid,))
+        db.execute("UPDATE outbox SET body=? || body WHERE sid=? AND body NOT LIKE 'Архив · %'",
+                   (f"Архив · TCP {row['port']}\n", sid))
+
+
+def past_endpoint(db, sid, before=2**63 - 1):
+    return db.execute(
+        "SELECT * FROM endpoint_history WHERE sid=? AND until_ts<? ORDER BY until_ts DESC LIMIT 1",
+        (sid, before),
+    ).fetchone()
+
+
 def latest(db, server):
     return {
         r["country"]: (r["ok"], r["ms"])
@@ -320,7 +359,7 @@ def previous(db, sid, samples):
         if key in samples:
             continue
         last = db.execute(
-            "SELECT ts,ok,ms FROM samples WHERE sid=? AND country=? AND ok IS NOT NULL "
+            "SELECT ts,ok,ms FROM active_samples WHERE sid=? AND country=? AND ok IS NOT NULL "
             "ORDER BY ts DESC LIMIT 1", (sid, key)
         ).fetchone()
         if last:
@@ -352,17 +391,18 @@ def console_result(ts, port, samples, issue):
 def run_check(db, row, ts):
     samples, issue = measure(row["ip"], row["port"])
     finished = int(time.time())
-    record(db, row["id"], finished, samples, issue)
+    if not record(db, row["id"], finished, samples, issue, target=(row["ip"], row["port"])):
+        return
     print(console_result(finished, row["port"], samples, issue), flush=True)
 
 
-def record(db, sid, ts, samples, issue=""):
+def record(db, sid, ts, samples, issue="", target=None):
     """Update regional incident state and queue notifications in one transaction."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = current(db, sid)
-        if not row or row["last"] >= ts:
-            return
+        if not row or row["last"] >= ts or (target and target != (row["ip"], row["port"])):
+            return False
         notes = []
         for key, label in REGIONS.items():
             ok, ms = samples.get(key, (None, None))
@@ -438,6 +478,9 @@ def record(db, sid, ts, samples, issue=""):
             )
 
 
+    return True
+
+
 def claim(db, ts):
     """Reserve three regional checks per cycle. Each can include a second probe."""
     with db:
@@ -457,12 +500,13 @@ def claim(db, ts):
         return row
 
 
-def summary(db, sid, since):
+def summary(db, sid, since, until=None):
     lines = []
+    source = "active_samples" if until is None else "samples"
     totals = {row["country"]: row for row in db.execute(
-        """SELECT country, count(*) n, count(ok) known, sum(ok) good, avg(ms) ms
-           FROM samples WHERE sid=? AND ts>=? GROUP BY country""",
-        (sid, since),
+        f"""SELECT country, count(*) n, count(ok) known, sum(ok) good, avg(ms) ms
+           FROM {source} WHERE sid=? AND ts>=? AND ts<? GROUP BY country""",
+        (sid, since, until if until is not None else 2**63 - 1),
     )}
     if not totals:
         return "За этот период проверок не было."
@@ -488,7 +532,7 @@ def chart(db, sid):
     result = []
     for key, label in REGIONS.items():
         rows = db.execute(
-            "SELECT ok,ms FROM samples WHERE sid=? AND country=? ORDER BY ts DESC LIMIT 20",
+            "SELECT ok,ms FROM active_samples WHERE sid=? AND country=? ORDER BY ts DESC LIMIT 20",
             (sid, key),
         ).fetchall()
         bar = "".join(
@@ -550,6 +594,7 @@ def maintenance(db, ts):
             db.execute("INSERT INTO outbox(sid,body,created) VALUES(?,?,?)", (sid, body, ts))
         if setting(db, "clean") != date:
             db.execute("DELETE FROM samples WHERE ts<?", (ts - 31 * 86400,))
+            db.execute("DELETE FROM endpoint_history WHERE until_ts<?", (ts - 31 * 86400,))
             db.execute("DELETE FROM outbox WHERE created<?", (ts - 86400,))
             put(db, "clean", date)
         if today.hour >= 20 and setting(db, "digest") and setting(db, "sent") != date:

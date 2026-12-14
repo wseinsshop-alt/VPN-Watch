@@ -321,8 +321,10 @@ class Bot:
 
     def confirm(self):
         d = self.dialog
+        title = "Изменить адрес" if "edit" in d else "3 / 3"
+        detail = "Старые проверки останутся в архиве. " if "edit" in d else ""
         self.screen(
-            f"3 / 3  ·  {d['name']}\n\n{d['ip']}  ·  TCP {d['port']}\n\n"
+            f"{title}  ·  {d['name']}\n\n{d['ip']}  ·  TCP {d['port']}\n\n{detail}"
             "Check-Host и его точки получат IP и порт. Отчёт может быть публичным. "
             "Добавляй только свой сервер или сервер с разрешением владельца.",
             [[("Мой сервер · начать замеры", "accept:" + d["nonce"])], HOME],
@@ -332,11 +334,15 @@ class Bot:
         cmd, *args = data.split(":")
         if cmd == "accept":
             d = self.dialog
-            if not d or args != [d.get("nonce")] or "ip" not in d:
+            if not d or args != [d.get("nonce")] or "ip" not in d or now >= d["expires"]:
                 return self.screen("Подтверждение устарело.", [HOME])
             self.dialog = None
             try:
-                sid = w.add(self.db, d["name"], d["ip"], d["port"], notify=True)
+                if "edit" in d:
+                    sid = d["edit"]
+                    w.change_endpoint(self.db, sid, d["ip"], d["port"], now)
+                else:
+                    sid = w.add(self.db, d["name"], d["ip"], d["port"], notify=True)
             except ValueError as exc:
                 return self.screen(str(exc), [HOME])
             WAKE.set()
@@ -393,10 +399,30 @@ class Bot:
                                w.summary(self.db, sid, now - 86400) +
                                "\n\nВ проценты входят только подтверждённые результаты.", back)
         if cmd == "manage":
-            return self.screen(row["name"] + "\n\nЗдесь можно изменить название или убрать "
-                               "сервер из мониторинга. Это не затронет сам VPS.",
-                               [[("Переименовать", f"rename:{sid}")],
-                                [("Убрать из мониторинга", f"remove:{sid}")], *back])
+            controls = [[("Изменить IP и порт", f"endpoint:{sid}")],
+                        [("Переименовать", f"rename:{sid}")]]
+            if w.past_endpoint(self.db, sid):
+                controls.append([("Архив проверок", f"archive:{sid}")])
+            return self.screen(f"{row['name']} · TCP {row['port']}\n\nИзменения затронут только мониторинг. "
+                               "При смене адреса или порта статистика начнётся заново.",
+                               controls + [[("Убрать из мониторинга", f"remove:{sid}")], *back])
+        if cmd == "endpoint":
+            self.dialog = {"edit": sid, "name": row["name"], "nonce": secrets.token_hex(8),
+                           "expires": now + 300}
+            return self.screen("Изменить IP и порт\n\nВведи публичный IP и порт через двоеточие "
+                               "или пробел. Адрес получит Telegram. Ключи и подписка не нужны.", back)
+        if cmd == "archive":
+            before = int(args[1]) if len(args) == 2 and args[1].isdigit() and len(args[1]) <= 18 else 2**63 - 1
+            archived = w.past_endpoint(self.db, sid, before)
+            if not archived:
+                return self.card(row, "Архив пуст.")
+            end = archived["until_ts"]
+            older = w.past_endpoint(self.db, sid, end)
+            controls = [[("Ещё раньше", f"archive:{sid}:{end}")]] if older else []
+            return self.screen(f"Архив · {row['name']} · TCP {archived['port']}\n"
+                               f"До {w.stamp(end)} МСК\n\n" +
+                               w.summary(self.db, sid, older["until_ts"] if older else 0, end),
+                               controls + [[("‹ Управление", f"manage:{sid}")], *back])
         if cmd == "rename":
             self.dialog = {"rename": sid, "expires": now + 300}
             return self.screen(
@@ -552,7 +578,7 @@ def run():
             w.put(db, "check_host_diagnostics", 1)
     offset = w.setting(db, "offset")
     rows = db.execute("SELECT * FROM servers ORDER BY id").fetchall()
-    print(f"VPN-Watch 2.0.2 · Check-Host · серверов {len(rows)} · бот запущен. Откройте /start.", flush=True)
+    print(f"VPN-Watch 2.1 · Check-Host · серверов {len(rows)} · бот запущен. Откройте /start.", flush=True)
     for row in rows:
         if row["last"] and row["last"] >= w.setting(db, "check_host_v2"):
             print("Последняя сохранённая проверка", flush=True)
