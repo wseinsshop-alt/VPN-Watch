@@ -41,6 +41,17 @@ class TestMonitor(unittest.TestCase):
         self.tg = Mock(return_value={"message_id": 25})
         self.bot = Bot(self.db, self.tg, 55)
 
+    def test_summary_reads_all_regions_once(self):
+        w.record(self.db, self.sid, START, GOOD)
+        w.record(self.db, self.sid, START + 300, BAD)
+        queries = []
+        self.db.set_trace_callback(queries.append)
+        result = w.summary(self.db, self.sid, START)
+        self.db.set_trace_callback(None)
+        self.assertIn("50.0%", result)
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(w.summary(self.db, self.sid, START + 301).count("нет данных"), len(w.REGIONS))
+
     def alerts(self):
         return [r[0] for r in self.db.execute("SELECT body FROM outbox ORDER BY id")]
 

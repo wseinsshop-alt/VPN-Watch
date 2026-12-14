@@ -330,13 +330,14 @@ def claim(db, ts):
 
 def summary(db, sid, since):
     lines = []
+    totals = {row["country"]: row for row in db.execute(
+        """SELECT country, count(*) n, count(ok) known, sum(ok) good, avg(ms) ms
+           FROM samples WHERE sid=? AND ts>=? GROUP BY country""",
+        (sid, since),
+    )}
     for key, label in REGIONS.items():
-        r = db.execute(
-            """SELECT count(*) n, count(ok) known, sum(ok) good, avg(ms) ms
-                          FROM samples WHERE sid=? AND country=? AND ts>=?""",
-            (sid, key, since),
-        ).fetchone()
-        if not r["known"]:
+        r = totals.get(key)
+        if not r or not r["known"]:
             lines.append(f"{label}  ·  нет данных")
             continue
         percent = 100 * r["good"] / r["known"]
