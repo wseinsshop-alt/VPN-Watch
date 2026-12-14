@@ -149,12 +149,17 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS budget(ts INTEGER);
     CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,
       sid INTEGER REFERENCES servers ON DELETE CASCADE, body TEXT, created INTEGER);
+    CREATE TABLE IF NOT EXISTS delivery_retry(
+      id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+      attempts INTEGER NOT NULL, due INTEGER NOT NULL);
     """)
     return db
 
 
 def setting(db, k, default=0):
     row = db.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    if k == "period" and row and row[0] not in INTERVALS:
+        return 5
     return row[0] if row else default
 
 

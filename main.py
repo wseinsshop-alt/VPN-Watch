@@ -116,9 +116,15 @@ class Bot:
         self.last = self.tg("sendMessage", **params)["message_id"]
 
     def deliver(self):
-        for alert in self.db.execute(
-            "SELECT * FROM outbox ORDER BY id LIMIT 5"
-        ).fetchall():
+        ts = int(time.time())
+        if w.setting(self.db, "telegram_after") > ts:
+            return
+        alerts = self.db.execute(
+            """SELECT o.*, coalesce(r.attempts,0) attempts FROM outbox o
+            LEFT JOIN delivery_retry r ON o.id=r.id
+            WHERE coalesce(r.due,0)<=? ORDER BY o.id LIMIT 5""", (ts,)
+        ).fetchall()
+        for alert in alerts:
             try:
                 self.tg(
                     "sendMessage",
@@ -126,10 +132,32 @@ class Bot:
                     text=formatted(alert["body"]),
                     parse_mode="HTML",
                 )
-            except SERVICE_ERRORS:
-                LOG.warning(
-                    "Не удалось отправить уведомление. Проверьте /start и OWNER_ID."
-                )
+            except SERVICE_ERRORS as exc:
+                attempts = alert["attempts"] + 1
+                delay = min(3600, 15 * 2 ** min(attempts, 7))
+                limited = isinstance(exc, HTTPError) and exc.code == 429
+                if limited:
+                    delay = max(delay, 60)
+                    try:
+                        retry = json.loads(exc.read(4096))["parameters"]["retry_after"]
+                        if type(retry) is int and 0 < retry < 2**31:
+                            delay = max(delay, retry)
+                    except SERVICE_ERRORS:
+                        pass
+                due = int(time.time()) + delay
+                with self.db:
+                    self.db.execute(
+                        """INSERT OR REPLACE INTO delivery_retry(id,attempts,due)
+                        SELECT id,?,? FROM outbox WHERE id=?""",
+                        (attempts, due, alert["id"]),
+                    )
+                    if limited:
+                        w.put(self.db, "telegram_after", due)
+                LOG.warning("Уведомление отложено на %d с (%s)", delay, type(exc).__name__)
+                # A rejected message should not block unrelated alerts. For a service
+                # outage avoid a burst of additional requests in this poll.
+                if isinstance(exc, HTTPError) and exc.code == 400:
+                    continue
                 break
             with self.db:
                 self.db.execute("DELETE FROM outbox WHERE id=?", (alert["id"],))
@@ -224,6 +252,7 @@ class Bot:
     def settings(self):
         minutes = w.setting(self.db, "period", 5)
         daily = w.setting(self.db, "digest")
+        queued = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
         servers = self.db.execute("SELECT count(*) FROM servers").fetchone()[0]
         used = (
             3
@@ -235,6 +264,7 @@ class Bot:
             f"⚙  Настройки\n\nИнтервал в минутах · {minutes}\n"
             f"По расписанию до {servers * 3 * 60 // minutes} тестов в час.\n"
             f"Локальный счётчик за час · {used} из {w.BUDGET}\n\n"
+            f"Уведомлений в очереди · {queued}\n"
             "Тревога после трёх пропусков подряд в одной стране. Время московское.",
             [
                 [

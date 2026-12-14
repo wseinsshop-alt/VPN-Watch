@@ -256,6 +256,38 @@ class TestMonitor(unittest.TestCase):
         self.record(BAD)
         self.assertFalse(self.db.execute("SELECT * FROM samples").fetchall())
 
+    def test_invalid_period_has_safe_default(self):
+        with self.db:
+            w.put(self.db, "period", 0)
+        self.bot.settings()
+        self.assertIn("минутах · 5", self.tg.call_args.kwargs["text"])
+
+    def test_send_throttle_survives_restart(self):
+        import io
+        with self.db:
+            self.db.execute("INSERT INTO outbox(body,created) VALUES('alert',?)",(START,))
+        self.tg.side_effect=HTTPError("test",429,"wait",{},io.BytesIO(b'{"parameters":{"retry_after":300}}'))
+        with patch("main.time.time",return_value=START), self.assertLogs("vpnwatch"):
+            self.bot.deliver()
+        with closing(w.connect(self.path)) as db:
+            after_restart=Bot(db,self.tg,55)
+            self.tg.side_effect=None
+            with patch("main.time.time",return_value=START+299):
+                after_restart.deliver()
+                self.tg.assert_called_once()
+            with patch("main.time.time",return_value=START+300):
+                after_restart.deliver()
+            self.assertFalse(db.execute("SELECT * FROM delivery_retry").fetchall())
+        self.assertFalse(self.alerts())
+
+    def test_rejected_alert_does_not_block_queue(self):
+        with self.db:
+            self.db.executemany("INSERT INTO outbox(body,created) VALUES(?,?)",[("a",START),("b",START)])
+        self.tg.side_effect=[HTTPError("test",400,"bad",{},None),True]
+        with self.assertLogs("vpnwatch"):
+            self.bot.deliver()
+        self.assertEqual(self.alerts(),["a"])
+
     def test_mute_and_delivery(self):
         self.bot.action("mute:1", START)
         self.record(BAD, BAD, BAD, GOOD)
