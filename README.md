@@ -144,6 +144,10 @@ command -v flock
 <a id="vps"></a>
 ## Установка на VPS
 
+<img src="https://raw.githubusercontent.com/wseinsshop-alt/VPN-Watch/main/docs/installer.png" width="740" alt="VPN-Watch в терминале. Предпросмотр этапов установки на VPS">
+
+В каталоге проекта выполните `bash install.sh --preview`, чтобы посмотреть план без установки и сетевых запросов. Команда `bash install.sh --help` покажет параметры запуска. Для просмотра без цвета используйте `NO_COLOR=1 bash install.sh --preview`.
+
 Для Ubuntu 22.04 или 24.04 и Debian 12+ с systemd. Нужны curl и права root либо sudo.
 
 ```bash
@@ -153,7 +157,7 @@ command -v flock
    if [ "$(id -u)" -eq 0 ]; then bash "$tmp"; else sudo bash "$tmp"; fi)
 ```
 
-Установщик запускает локальные тесты, запрашивает токен скрытым вводом и создаёт службу `vpn-watch`. Для обновления повторите команду. Из каталога исходников доступны `bash install.sh --preview` и `sudo bash install.sh --configure`.
+Установщик запускает локальные тесты, запрашивает токен скрытым вводом и создаёт службу `vpn-watch`. Для обновления повторите команду. Чтобы поменять токен и ID, из каталога исходников выполните `sudo bash install.sh --configure`.
 
 Чтобы не писать IP в Telegram, добавьте его локально после первого `/start`. Globalping всё равно получит адрес и порт.
 

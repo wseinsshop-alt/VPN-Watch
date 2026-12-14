@@ -2,29 +2,124 @@
 # VPN-Watch • Ubuntu 22.04/24.04 or Debian 12+ with systemd
 set -Eeuo pipefail
 umask 077
-sea='' sky='' reset=''
-if [[ -t 1 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
-  sea=$'\033[1;36m' sky=$'\033[1;34m' reset=$'\033[0m'
-  if [[ $TERM == *256color* ]]; then sea=$'\033[38;5;86m' sky=$'\033[38;5;111m'; fi
+accent='' second='' bold='' green='' red='' reset=''
+if [[ -t 1 && -t 2 && ${TERM:-dumb} != dumb && ! -v NO_COLOR ]]; then
+  accent=$'\033[1;36m' second=$'\033[1;34m'
+  if [[ $TERM == *256color* || ${COLORTERM:-} == truecolor ]]; then
+    accent=$'\033[38;5;86m' second=$'\033[38;5;111m'
+  fi
+  bold=$'\033[1m' green=$'\033[1;32m' red=$'\033[1;31m' reset=$'\033[0m'
 fi
-printf '\n%s' "$sea"
-printf '%s\n' '  █  █ █▀▀▄ █▄  █    ▄      ▄' '  █  █ █▄▄▀ █ ▀▄█  ▄██▄   ▄██▄' '  ▀▄▄▀ █    █   █ ▀▀  ▀▄▄▀   ▀▀'
-printf '  %sVPN WATCH%s    /    Telegram  +  Globalping\n\n' "$sky" "$reset"
-steps=('Подготовка системы' 'Загрузка и проверка кода' 'Подключение Telegram' 'Запуск службы')
-step() {
-  printf '\n  %s%02d / 04%s  %s\n' "$sea" "$1" "$reset" "${steps[$1-1]}"
+
+phases=(
+  'Подготовка VPS'
+  'Проверка кода'
+  'Доступ к боту'
+  'Запуск VPN-Watch'
+)
+hints=(
+  'Python и сертификаты'
+  'Загрузка и тесты'
+  'Токен и Telegram ID'
+  'Служба systemd'
+)
+
+# Keep the installer self-contained for downloads and SSH sessions.
+ui_width=${COLUMNS:-}
+if [[ -z $ui_width && -t 1 ]] && ui_size=$(stty size 2>/dev/null <&1); then
+  ui_width=${ui_size##* }
+fi
+if [[ $ui_width =~ ^[0-9]{1,4}$ ]] && (( 10#$ui_width > 0 )); then
+  ui_width=$((10#$ui_width))
+else
+  ui_width=80
+fi
+
+banner() {
+  printf '\n'
+  if (( ui_width >= 60 )); then
+    printf '  %s%s %s%s%s\n' "$accent" '█  █ █▀▀▄ █▄  █' "$second" '   ▄      ▄' "$reset"
+    printf '  %s%s %s%s%s\n' "$accent" '█  █ █▄▄▀ █ ▀▄█' "$second" ' ▄██▄   ▄██▄' "$reset"
+    printf '  %s%s %s%s%s\n' "$accent" '▀▄▄▀ █    █   █' "$second" '▀▀  ▀▄▄▀   ▀▀' "$reset"
+    printf '  %s%s%s   /   %s\n' "$bold" 'VPN-Watch' "$reset" 'Telegram × Globalping'
+    printf '  %s%s%s   ·   %s\n' "$second" "$1" "$reset" 'Python 3.10+  ·  SQLite'
+  else
+    printf '  %s%s%s' "$accent" 'VPN-Watch' "$reset"
+    if (( ui_width < 32 )); then printf '\n  '; else printf '  ·  '; fi
+    printf '%s%s%s\n' "$second" "$1" "$reset"
+  fi
 }
-finish() {
-  printf '\n  Откройте /start в личном чате с ботом.\n'
-  printf '  Журнал   sudo journalctl -u vpn-watch -n 40 -f\n'
-  printf '  Данные   /var/lib/vpn-watch\n\n'
+
+section() {
+  printf '\n  %s◆%s  %s%s%s\n' "$accent" "$reset" "$bold" "$1" "$reset"
 }
-case "$#:$*" in
-  1:--preview) echo '  ПРЕДПРОСМОТР · без изменений'; for i in 1 2 3 4; do step "$i"; done; finish; exit 0 ;;
-  1:--help|1:-h) echo 'sudo bash install.sh [--configure] · bash install.sh --preview'; exit 0 ;;
+
+# The preview is a plan. The progress bar is for the running installer only.
+preview_plan() {
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  section 'План установки'
+  for ((i=0; i<total; i++)); do
+    printf '  %s%02d/%02d%s  %s' "$accent" "$((i+1))" "$total" "$reset" "${phases[i]}"
+    if (( ui_width >= 60 )); then
+      printf '%*s%s│%s  %s' "$((22-${#phases[i]}))" '' "$second" "$reset" "${hints[i]}"
+    fi
+    printf '\n'
+  done
+}
+
+stage() {
+  local LC_ALL=C.UTF-8 i total=${#phases[@]}
+  printf '\n  %s%02d/%02d%s  %s%s%s' "$accent" "$1" "$total" "$reset" "$bold" "${phases[$1-1]}" "$reset"
+  if (( ui_width >= 48 )); then
+    printf '%*s%s' "$((22-${#phases[$1-1]}))" '' "$second"
+    for ((i=1; i<=total; i++)); do
+      if (( i <= $1 )); then printf '━━'; else printf '┄┄'; fi
+    done
+    printf '%s' "$reset"
+  fi
+  printf '\n'
+}
+
+fail() {
+  printf '\n  %s×%s  %s\n\n' "$red" "$reset" "$1" >&2
+  exit 1
+}
+
+commands() {
+  section 'Управление на VPS'
+  printf '  %s\n' 'sudo systemctl status vpn-watch --no-pager' \
+    'sudo journalctl -u vpn-watch -n 30 -f'
+  printf '\n'
+}
+
+next_steps() {
+  section 'После установки'
+  printf '  Откройте /start в чате.\n  Добавьте сервер в меню.\n'
+  printf '  Данные  /var/lib/vpn-watch\n'
+  commands
+}
+
+case "$#:${1:-}" in
+  1:--preview)
+    banner 'ПРЕДПРОСМОТР'
+    printf '  Без изменений на сервере.\n'
+    preview_plan
+    next_steps
+    exit 0 ;;
+  1:--help|1:-h)
+    printf '%s\n' 'VPN-Watch  /  Telegram × Globalping' \
+      '  sudo bash install.sh               Установка или обновление' \
+      '  sudo bash install.sh --configure   Изменить токен и ID' \
+      '  bash install.sh --preview          Показать план без установки' \
+      '  NO_COLOR=1                         Отключить цвет'
+    exit 0 ;;
   0:|1:--configure) ;;
-  *) exit 2 ;;
+  *) fail 'Проверьте параметры. См. bash install.sh --help.' ;;
 esac
+mode='УСТАНОВКА'
+if [[ ${1:-} == --configure ]]; then mode='НАСТРОЙКА'
+elif [[ -f /etc/systemd/system/vpn-watch.service ]]; then mode='ОБНОВЛЕНИЕ'; fi
+banner "$mode"
 [[ $EUID == 0 && -d /run/systemd/system ]] || { echo 'Нужны root и systemd.'; exit 1; }
 exec 9>/run/vpn-watch-install.lock
 flock -n 9 || { echo 'Установщик уже работает.'; exit 1; }
@@ -34,12 +129,12 @@ conf=/etc/vpn-watch.json
 unit=/etc/systemd/system/vpn-watch.service
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-step 1
+stage 1
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 apt-get update -qq
 apt-get install -y -qq curl ca-certificates python3
 python3 -c 'import ssl,sqlite3,sys; sys.exit(0 if sys.version_info >= (3,10) else "Требуется Python 3.10+")'
-step 2
+stage 2
 curl -fsSL --retry 3 https://codeload.github.com/wseinsshop-alt/VPN-Watch/tar.gz/refs/heads/main -o "$temp/src.tgz"
 mkdir "$temp/src"
 tar -xzf "$temp/src.tgz" --strip-components=1 -C "$temp/src"
@@ -50,7 +145,7 @@ if ! id vpn-watch >/dev/null 2>&1; then
 fi
 install -d -m 700 -o vpn-watch -g vpn-watch "$data"
 install -d -m 755 "$app"
-step 3
+stage 3
 if [[ ! -s $conf || ${1:-} == --configure ]]; then
   python3 -c '
 import getpass,json,re,sys
@@ -86,7 +181,7 @@ ReadWritePaths=/var/lib/vpn-watch
 [Install]
 WantedBy=multi-user.target
 UNIT
-step 4
+stage 4
 files=("$app/main.py" "$app/watch.py" "$conf" "$unit")
 for file in "${files[@]}"; do
   if [[ -f $file ]]; then cp -p "$file" "$temp/${file##*/}.old"; fi
@@ -115,5 +210,5 @@ sleep 3
 systemctl is-active --quiet vpn-watch
 systemctl enable vpn-watch
 trap - ERR
-printf '\n  %s✓%s  Служба vpn-watch запущена\n' "$sea" "$reset"
-finish
+printf '\n  %s✓%s  Служба vpn-watch запущена\n' "$green" "$reset"
+next_steps
