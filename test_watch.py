@@ -40,7 +40,28 @@ class TestMonitor(unittest.TestCase):
         self.db.set_trace_callback(None)
         self.assertIn("50.0%", result)
         self.assertEqual(len(queries), 1)
-        self.assertEqual(w.summary(self.db, self.sid, START + 301).count("нет данных"), len(w.REGIONS))
+        self.assertEqual(w.summary(self.db, self.sid, START + 301), "За этот период проверок не было.")
+
+    def test_six_panel_checks_distinguish_timeouts_from_missing(self):
+        failed = dict.fromkeys(w.REGIONS, (0, None))
+        partial = {k: failed[k] for k in ("DE", "NL")}
+        self.record(failed, failed, failed, failed, partial, failed)
+        text = w.summary(self.db, self.sid, START)
+        self.assertEqual(text.count("Успешно · 0 из 6"), 2)
+        self.assertIn("Успешно · 0 из 5", text)
+        self.assertEqual(text.count("Проверок без подтверждения · 1"), 1)
+        self.assertNotIn("без данных", text)
+        log = w.console_result(START, 443, partial, "Check-Host · замер не завершён")
+        self.assertIn("Россия · проверка не подтверждена", log)
+        self.assertEqual(log.count("обе точки не подключились"), 2)
+        self.assertNotIn(IP, log)
+
+    def test_no_confirmed_probes_do_not_produce_zero_percent(self):
+        self.record({}, {})
+        text = w.summary(self.db, self.sid, START)
+        self.assertNotIn("%", text)
+        self.assertEqual(text.count("Проверок без подтверждения · 2"), 3)
+        self.assertNotIn("проверок не было", text)
 
     def alerts(self):
         return [r[0] for r in self.db.execute("SELECT body FROM outbox ORDER BY id")]
@@ -281,7 +302,7 @@ class TestMonitor(unittest.TestCase):
             self.assertIn("100.0%", self.alerts()[0])
             w.maintenance(worker, START + 18001)
             self.assertEqual(len(self.alerts()), 2)
-            self.assertIn("нет данных", self.alerts()[1])
+            self.assertIn("проверок не было", self.alerts()[1])
         self.bot.action(f"reports:{self.sid}:0", START + 18002)
         w.maintenance(self.db, START + 22000)
         self.assertEqual(len(self.alerts()), 2)

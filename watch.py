@@ -308,7 +308,7 @@ def details(samples):
     lines = []
     for key, label in REGIONS.items():
         ok, ms = samples.get(key, (None, None))
-        result = "нет замера" if ok is None else (f"{ms:g} мс" if ok else "нет связи с двух точек")
+        result = "нет подтверждения" if ok is None else (f"{ms:g} мс" if ok else "нет связи с двух точек")
         lines.append(f"{label}  ·  {result}")
     return "\n".join(lines)
 
@@ -333,12 +333,27 @@ def available(db, ts):
     return setting(db, "backup_pause") <= ts
 
 
+def console_result(ts, port, samples, issue):
+    lines = [f"{stamp(ts)} МСК · Check-Host · TCP {port}"]
+    for key, label in REGIONS.items():
+        country = label.split(" ", 1)[1]
+        if key not in samples:
+            result = "проверка не подтверждена"
+        elif samples[key][0]:
+            result = f"подключение за {samples[key][1]:g} мс"
+        else:
+            result = "обе точки не подключились"
+        lines.append(f"  {country} · {result}")
+    if issue:
+        lines.append(issue)
+    return "\n".join(lines)
+
+
 def run_check(db, row, ts):
     samples, issue = measure(row["ip"], row["port"])
-    record(db, row["id"], int(time.time()), samples, issue)
-    result = " ".join(f"{key}=" + ("?" if key not in samples else
-                      "ok" if samples[key][0] else "failed") for key in REGIONS)
-    print(f"Check-Host · TCP {row['port']} · {result}" + (f" · {issue}" if issue else ""), flush=True)
+    finished = int(time.time())
+    record(db, row["id"], finished, samples, issue)
+    print(console_result(finished, row["port"], samples, issue), flush=True)
 
 
 def record(db, sid, ts, samples, issue=""):
@@ -449,20 +464,24 @@ def summary(db, sid, since):
            FROM samples WHERE sid=? AND ts>=? GROUP BY country""",
         (sid, since),
     )}
+    if not totals:
+        return "За этот период проверок не было."
     for key, label in REGIONS.items():
         r = totals.get(key)
         if not r:
-            lines.append(f"{label}  ·  нет данных за интервал")
+            lines.append(f"{label}  ·  проверок не было")
             continue
         if not r["known"]:
-            lines.append(f"{label}  ·  без данных {r['n']} из {r['n']}")
+            lines.append(f"{label}  ·  нет подтверждённых результатов\nПроверок без подтверждения · {r['n']}")
             continue
         percent = 100 * r["good"] / r["known"]
         avg = f" · {r['ms']:.0f} мс" if r["ms"] is not None else ""
-        lines.append(
-            f"{label}  ·  {percent:.1f}%{avg}\n{r['good']}/{r['known']} с ответом · без данных {r['n'] - r['known']}"
-        )
-    return "\n".join(lines)
+        line = (f"{label}  ·  {percent:.1f}%{avg}\n"
+                f"Успешно · {r['good']} из {r['known']}")
+        if r["n"] > r["known"]:
+            line += f"\nПроверок без подтверждения · {r['n'] - r['known']}"
+        lines.append(line)
+    return "\n\n".join(lines)
 
 
 def chart(db, sid):
@@ -524,9 +543,8 @@ def maintenance(db, ts):
             body = (f"📊  {row['name']}  ·  за {REPORTS[minutes]}\n"
                     f"{stamp(ts)} МСК\n\n" + summary(db, sid, ts - step))
             if row["last"] < ts - step:
-                body += "\n\nВ этом интервале замеров не было."
                 if row["last"]:
-                    body += " Последний замер · " + stamp(row["last"]) + " МСК."
+                    body += "\nПоследний замер · " + stamp(row["last"]) + " МСК."
             elif row["issue"]:
                 body += "\n\nПоследний замер · " + row["issue"]
             db.execute("INSERT INTO outbox(sid,body,created) VALUES(?,?,?)", (sid, body, ts))

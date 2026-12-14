@@ -550,11 +550,15 @@ def run():
             if not w.setting(db, "check_host_v2"):
                 w.put(db, "check_host_v2", int(time.time()))
             w.put(db, "check_host_diagnostics", 1)
+    offset = w.setting(db, "offset")
+    rows = db.execute("SELECT * FROM servers ORDER BY id").fetchall()
+    print(f"VPN-Watch 2.0.2 · Check-Host · серверов {len(rows)} · бот запущен. Откройте /start.", flush=True)
+    for row in rows:
+        if row["last"] and row["last"] >= w.setting(db, "check_host_v2"):
+            print("Последняя сохранённая проверка", flush=True)
+            print(w.console_result(row["last"], row["port"], w.latest(db, row), row["issue"]), flush=True)
     thread = threading.Thread(target=scheduler, args=(path,), daemon=True)
     thread.start()
-    offset = w.setting(db, "offset")
-    count = db.execute("SELECT COUNT(*) FROM servers").fetchone()[0]
-    print(f"VPN-Watch 2.0.1 · Check-Host · серверов {count} · бот запущен. Откройте /start.", flush=True)
     try:
         while not STOP.is_set():
             try:
