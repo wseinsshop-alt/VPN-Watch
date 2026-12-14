@@ -37,7 +37,9 @@ WAKE = threading.Event()
 
 def credentials():
     path = Path(os.getenv("WATCH_CONFIG", ROOT / "config.json"))
-    cfg = json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
+    cfg = {}
+    if not (os.getenv("BOT_TOKEN") and os.getenv("OWNER_ID")) and path.is_file():
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     token = str(os.getenv("BOT_TOKEN") or cfg.get("bot_token", "")).strip()
     owner = str(os.getenv("OWNER_ID") or cfg.get("owner_id", "")).strip()
     if not re.fullmatch(r"[0-9]{1,18}:[\w-]{20,}", token, re.ASCII) or not re.fullmatch(
@@ -436,12 +438,25 @@ class Bot:
 
 
 def scheduler(path):
+    # Reconnect even when the initial connection fails (e.g. transient database lock).
+    while not STOP.is_set():
+        try:
+            scheduler_session(path)
+        except Exception as exc:
+            LOG.error("Перезапуск планировщика через 15 секунд (%s)", type(exc).__name__)
+            STOP.wait(15)
+
+
+def scheduler_session(path):
     db = w.connect(path)
     try:
         while not STOP.is_set():
             try:
                 ts = int(time.time())
-                w.maintenance(db, ts)
+                try:
+                    w.maintenance(db, ts)
+                except (ArithmeticError, ValueError, TypeError, KeyError) as exc:
+                    LOG.error("Ошибка подготовки отчёта (%s)", type(exc).__name__)
                 row = w.claim(db, ts)
                 if row:
                     samples, issue = w.measure(row["ip"], row["port"])
@@ -523,10 +538,16 @@ def run():
                     timeout=8,
                     allowed_updates=["message", "callback_query"],
                 )
+                if not isinstance(updates, list):
+                    raise ValueError("Telegram update list")
                 for update in updates:
+                    if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+                        LOG.warning("Telegram вернул некорректное обновление")
+                        continue
                     try:
                         bot.handle(update)
-                    except SERVICE_ERRORS as exc:
+                    except Exception as exc:
+                        # Skip a single malformed event instead of replaying it on restart.
                         LOG.warning(
                             "Не удалось обработать сообщение (%s)", type(exc).__name__
                         )
@@ -551,6 +572,10 @@ def run():
 if __name__ == "__main__":
     try:
         run()
+    except (sqlite3.Error, OSError) as exc:
+        raise SystemExit(
+            f"Ошибка хранилища ({type(exc).__name__}). Проверьте конфиг, права записи в WATCH_DATA и свободное место."
+        ) from None
     except (ValueError, TypeError, AttributeError):
         raise SystemExit(
             "Проверьте config.json, токен, числовой ID владельца и параметры сервера."

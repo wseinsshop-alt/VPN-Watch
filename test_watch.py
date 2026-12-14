@@ -177,6 +177,35 @@ class TestMonitor(unittest.TestCase):
         self.assertIn("50.0%", w.summary(self.db, self.sid, START))
         self.assertIn("×·▁", w.chart(self.db, self.sid))
 
+    def test_invalid_schedule_isolated(self):
+        for minutes in (0,-1,42):
+            with self.db:
+                self.db.execute("INSERT INTO reports VALUES(?,?,?)",(self.sid,minutes,START))
+            w.maintenance(self.db,START)
+            self.assertIsNone(w.report(self.db,self.sid))
+        self.assertEqual(len(self.alerts()),3)
+        w.set_report(self.db,self.sid,15,START)
+        w.maintenance(self.db,START+901)
+        self.assertEqual(len(self.alerts()),4)
+
+    def test_worker_recovers_after_connection_failure(self):
+        import main
+        stop=Mock()
+        stop.is_set.side_effect=[False,False,True,True]
+        with patch.object(main,'STOP',stop), patch.object(main,'scheduler_session',
+                side_effect=[w.sqlite3.OperationalError("locked"), None]) as run, self.assertLogs("vpnwatch"):
+            main.scheduler(self.path)
+        self.assertEqual(run.call_count,2)
+        stop.wait.assert_called_once_with(15)
+
+    def test_environment_credentials_override_stale_file(self):
+        import main
+        file=Path(self.path).with_suffix(".json")
+        file.write_text("invalid",encoding="utf-8")
+        token="98:"+"a"*32
+        with patch.dict(main.os.environ,{"WATCH_CONFIG":str(file),"BOT_TOKEN":token,"OWNER_ID":"32"}):
+            self.assertEqual(main.credentials(),(token,32))
+
     def test_budget(self):
         with self.db:
             self.db.executemany("INSERT INTO budget VALUES(?)", [(START,)] * 80)

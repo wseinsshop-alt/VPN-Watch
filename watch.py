@@ -386,6 +386,13 @@ def maintenance(db, ts):
         ).fetchall()
         for row in due:
             sid, minutes = row["sid"], row["minutes"]
+            if type(minutes) is not int or minutes <= 0 or minutes not in REPORTS:
+                # A stale schedule must not stop checks for every other server.
+                if db.execute("DELETE FROM reports WHERE sid=? AND due=? AND minutes=?",
+                              (sid, row["due"], minutes)).rowcount:
+                    db.execute("INSERT INTO outbox(sid,body,created) VALUES(?,?,?)",
+                               (sid, f"⚠️ {row['name']} · неверный интервал отчётов. Выберите его заново.", ts))
+                continue
             step = minutes * 60
             next_due = row["due"] + ((ts - row["due"]) // step + 1) * step
             if not db.execute("UPDATE reports SET due=? WHERE sid=? AND due=? AND minutes=?",

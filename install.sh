@@ -38,7 +38,7 @@ step 1
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 apt-get update -qq
 apt-get install -y -qq curl ca-certificates python3
-python3 -c 'import sqlite3,sys; assert sys.version_info >= (3,10), "Python 3.10+"'
+python3 -c 'import ssl,sqlite3,sys; sys.exit(0 if sys.version_info >= (3,10) else "Требуется Python 3.10+")'
 step 2
 curl -fsSL --retry 3 https://codeload.github.com/wseinsshop-alt/VPN-Watch/tar.gz/refs/heads/main -o "$temp/src.tgz"
 mkdir "$temp/src"
