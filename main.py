@@ -70,6 +70,8 @@ def keyboard(rows):
     }
 
     def button(text, data):
+        if data.startswith("reportlink:") and w.valid_id(data.partition(":")[2]):
+            return {"text": text, "url": w.CHECK_HOST + "/check-report/" + data.partition(":")[2]}
         item = {"text": text, "callback_data": data}
         style = colors.get(data.partition(":")[0])
         if style:
@@ -231,6 +233,12 @@ class Bot:
              ("Тревоги · " + ("выкл" if row["muted"] else "вкл"), f"mute:{sid}")],
             [("Управление сервером", f"manage:{sid}")], HOME,
         ]
+        jobs = self.db.execute("SELECT seq,job FROM check_reports WHERE sid=? AND ts=? ORDER BY seq",
+                               (sid, row["last"]))
+        links = [("Перепроверка ↗" if seq else "Check-Host ↗", "reportlink:" + job)
+                 for seq, job in jobs if w.valid_id(job)]
+        if links:
+            controls.insert(1, links)
         self.screen("\n".join(lines), controls)
 
     def settings(self):

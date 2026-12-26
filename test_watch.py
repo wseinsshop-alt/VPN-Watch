@@ -70,6 +70,14 @@ class TestMonitor(unittest.TestCase):
         for i, sample in enumerate(samples):
             w.record(self.db, self.sid, START + i * 300, sample)
 
+    def test_report_links_are_bound_to_latest_result(self):
+        w.record(self.db, self.sid, START, GOOD, reports=["abc", "../invalid"])
+        self.assertEqual([r[0] for r in self.db.execute("SELECT job FROM check_reports")], ["abc"])
+        self.bot.card(w.current(self.db, self.sid))
+        self.assertIn("https://check-host.net/check-report/abc", str(self.tg.mock_calls))
+        w.record(self.db, self.sid, START + 1, {}, "offline")
+        self.assertFalse(self.db.execute("SELECT * FROM check_reports").fetchall())
+
     def test_check_host_contract(self):
         from urllib.parse import parse_qs, urlsplit
         ru, de, nl = (k + "1.node.check-host.net" for k in ("ru", "de", "nl"))
@@ -80,7 +88,9 @@ class TestMonitor(unittest.TestCase):
             {de: [{"time": 0.01232, "address": IP}], nl: None},
             {nl: [{"error": "Connection timed out"}]},
         ])
-        data, why = w.probe_group(IP, 8443, w.choose_nodes(fetch("directory"), {"DE","NL"}), fetch, Mock())
+        reports = []
+        data, why = w.probe_group(IP, 8443, w.choose_nodes(fetch("directory"), {"DE","NL"}), fetch, Mock(), reports=reports)
+        self.assertEqual(reports, ["aa11"])
         self.assertEqual(data, {"DE": (1, 12.3), "NL": (0, None)})
         self.assertFalse(why)
         query = parse_qs(urlsplit(fetch.call_args_list[1].args[0]).query)

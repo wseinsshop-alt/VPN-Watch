@@ -107,7 +107,7 @@ def choose_nodes(directory, missing, exclude=()):
             if not isinstance(loc, list) or not loc or not isinstance(loc[0], str):
                 continue
             country = loc[0].upper()
-            if country in choices and name not in exclude and re.fullmatch(r"[a-z0-9-]+\.node\.check-host\.net", name):
+            if country in choices and isinstance(name, str) and name not in exclude and re.fullmatch(r"[a-z0-9-]+\.node\.check-host\.net", name):
                 choices[country].append(name)
     return {random.choice(names): country for country, names in choices.items() if names}
 
@@ -120,6 +120,8 @@ def parse_nodes(data, selected, ip, reasons=None):
             continue
         result = results[0]
         if result.get("error"):
+            if result.get("address") and result["address"] != ip:
+                continue
             if result["error"] in ("Connection timed out", "Connection refused"):
                 samples[country] = (0, None)
                 if reasons is not None:
@@ -138,7 +140,7 @@ def parse_nodes(data, selected, ip, reasons=None):
     return samples
 
 
-def probe_group(ip, port, nodes, fetch, sleep, reasons=None):
+def probe_group(ip, port, nodes, fetch, sleep, reasons=None, reports=None):
     try:
         host = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         query = urlencode({"host": host, "node": list(nodes)}, doseq=True)
@@ -150,20 +152,22 @@ def probe_group(ip, port, nodes, fetch, sleep, reasons=None):
             return {}, "Check-Host · нет списка точек"
         selected = {name: country for name, country in nodes.items()
                     if isinstance(assigned.get(name), list) and assigned[name]
-                    and assigned[name][0] == country.lower()}
+                    and str(assigned[name][0]).upper() == country}
         if not selected:
             return {}, "Check-Host · нет запрошенных точек"
+        if reports is not None:
+            reports.append(job["request_id"])
         return poll(CHECK_HOST + "/check-result/" + job["request_id"], "Check-Host",
                     lambda data: parse_nodes(data, selected, ip, reasons),
                     lambda data, samples: all(k in samples for k in selected.values())
-                    or all(data.get(k) is not None for k in selected), fetch, sleep)
+                    or all(data.get(k) and data[k] != [None] for k in selected), fetch, sleep)
     except HTTPError as exc:
         return {}, "Лимит Check-Host" if exc.code == 429 else f"Check-Host HTTP {exc.code}"
     except NETWORK_ERRORS:
         return {}, "Нет ответа от Check-Host"
 
 
-def measure(ip, port, fetch=request, sleep=time.sleep):
+def measure(ip, port, fetch=request, sleep=time.sleep, reports=None):
     """Only two distinct negative probes can confirm regional unavailability."""
     ip, port = endpoint(f"{ip} {port}")
     try:
@@ -176,13 +180,13 @@ def measure(ip, port, fetch=request, sleep=time.sleep):
     if not nodes:
         return {}, "Check-Host не предоставил точки для выбранных стран."
     first_reason, second_reason = {}, {}
-    first, issue = probe_group(ip, port, nodes, fetch, sleep, first_reason)
+    first, issue = probe_group(ip, port, nodes, fetch, sleep, first_reason, reports)
     samples = {k: v for k, v in first.items() if v[0]}
     other = choose_nodes(directory, REGIONS.keys() - samples.keys(), exclude=nodes)
     notes = []
     # Never resubmit after an ambiguous connection failure or rate limit.
     if other and (not issue or "нет результатов от точек" in issue or "не завершён" in issue):
-        second, issue = probe_group(ip, port, other, fetch, sleep, second_reason)
+        second, issue = probe_group(ip, port, other, fetch, sleep, second_reason, reports)
         for country, result in second.items():
             if result[0]:
                 samples[country] = result
@@ -239,6 +243,9 @@ def connect(path):
     CREATE TABLE IF NOT EXISTS gaps(
       sid INTEGER REFERENCES servers ON DELETE CASCADE, country TEXT,
       amount INTEGER, PRIMARY KEY(sid,country));
+    CREATE TABLE IF NOT EXISTS check_reports(
+      sid INTEGER REFERENCES servers ON DELETE CASCADE, ts INTEGER NOT NULL,
+      seq INTEGER NOT NULL, job TEXT NOT NULL, PRIMARY KEY(sid,seq));
     CREATE TABLE IF NOT EXISTS reports(
       sid INTEGER PRIMARY KEY REFERENCES servers ON DELETE CASCADE,
       minutes INTEGER NOT NULL, due INTEGER NOT NULL);
@@ -305,6 +312,7 @@ def change_endpoint(db, sid, ip, port, now, notify=True):
             raise ValueError("Повтори изменение через несколько секунд.")
         db.execute("INSERT INTO endpoint_history VALUES(?,?,?,?)",
                    (sid, boundary, row["ip"], row["port"]))
+        db.execute("DELETE FROM check_reports WHERE sid=?", (sid,))
         db.execute("UPDATE servers SET ip=?,port=?,last=0,due=?,manual=?,missing=0,issue='' WHERE id=?",
                    (ip, port, boundary, int(notify), sid))
         db.execute("UPDATE health SET failures=0,first=0,opened=0 WHERE sid=?", (sid,))
@@ -389,20 +397,24 @@ def console_result(ts, port, samples, issue):
 
 
 def run_check(db, row, ts):
-    samples, issue = measure(row["ip"], row["port"])
+    reports = []
+    samples, issue = measure(row["ip"], row["port"], reports=reports)
     finished = int(time.time())
-    if not record(db, row["id"], finished, samples, issue, target=(row["ip"], row["port"])):
+    if not record(db, row["id"], finished, samples, issue, target=(row["ip"], row["port"]), reports=reports):
         return
     print(console_result(finished, row["port"], samples, issue), flush=True)
 
 
-def record(db, sid, ts, samples, issue="", target=None):
+def record(db, sid, ts, samples, issue="", target=None, reports=()):
     """Update regional incident state and queue notifications in one transaction."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = current(db, sid)
         if not row or row["last"] >= ts or (target and target != (row["ip"], row["port"])):
             return False
+        db.execute("DELETE FROM check_reports WHERE sid=?", (sid,))
+        db.executemany("INSERT INTO check_reports VALUES(?,?,?,?)",
+                       [(sid, ts, i, job) for i, job in enumerate(reports[:2]) if valid_id(job)])
         notes = []
         for key, label in REGIONS.items():
             ok, ms = samples.get(key, (None, None))
