@@ -540,6 +540,32 @@ def summary(db, sid, since, until=None):
     return "\n\n".join(lines)
 
 
+def history_page(db, sid, mode="all", cursor=0, newer=False):
+    """Read complete cycles for the current endpoint. Page by timestamp, not offset."""
+    filters = {"all": "1", "fail": "SUM(ok = 0) > 0", "gap": f"COUNT(ok) < {len(REGIONS)}"}
+    compare, order = (">", "ASC") if newer else ("<", "DESC")
+    boundary = cursor or (0 if newer else 2**63 - 1)
+    rows = db.execute(
+        f"""WITH cycles AS (
+              SELECT ts FROM active_samples WHERE sid=? AND ts {compare} ?
+              GROUP BY ts HAVING {filters[mode]} ORDER BY ts {order} LIMIT 7
+            )
+            SELECT s.ts, s.country, s.ok, s.ms FROM cycles c
+            JOIN samples s ON s.sid=? AND s.ts=c.ts ORDER BY s.ts {order}""",
+        (sid, boundary, sid),
+    )
+    groups = {}
+    for ts, region, ok, ms in rows:
+        group = groups.setdefault(ts, {})
+        if ok is not None:
+            group[region] = (ok, ms)
+    page = list(groups.items())[:6]
+    if newer:
+        page.reverse()
+    has_more = len(groups) > 6
+    return page, (has_more if newer else bool(cursor)), (bool(cursor) if newer else has_more)
+
+
 def chart(db, sid):
     result = []
     for key, label in REGIONS.items():

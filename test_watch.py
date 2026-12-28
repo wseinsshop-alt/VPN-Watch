@@ -318,6 +318,47 @@ class TestMonitor(unittest.TestCase):
         self.assertEqual(len(self.alerts()), 2)
         self.assertIsNone(w.report(self.db, self.sid))
 
+    def test_filtered_history_uses_stable_cursors_and_active_endpoint_only(self):
+        self.record(*([GOOD, BAD, {}] * 8))
+        page, newer, older = w.history_page(self.db, 1, "fail")
+        self.assertEqual((len(page), newer, older), (6, False, True))
+        self.assertTrue(all(values == BAD for _, values in page))
+        w.record(self.db, 1, START+7200, BAD)
+        second, newer, older = w.history_page(self.db, 1, "fail", page[-1][0])
+        self.assertEqual((len(second), newer, older), (2, True, False))
+        self.assertEqual(w.history_page(self.db, 1, "fail", second[0][0], True)[0], page)
+        self.assertTrue(all(not values for _, values in w.history_page(self.db, 1, "gap")[0]))
+        w.change_endpoint(self.db, 1, IP, 8443, START+7400)
+        self.assertEqual(w.history_page(self.db, 1)[0], [])
+
+    def test_read_only_history_and_periods(self):
+        self.record(BAD, {}, GOOD)
+        changes = self.db.total_changes
+        for action, expected in (("stats:1:1h", "100.0%"), ("stats:1:7", "50.0%"),
+                                 ("stats:1:30", "за 30 дней"), ("history:1:fail", "🇷🇺 ×"),
+                                 ("history:1:gap", "🇷🇺 —"), ("history:1:all", "🇷🇺 23.5"),
+                                 ("history:1:bad:999", "заново")):
+            self.bot.action(action, START+3900)
+            report = self.tg.call_args.kwargs
+            self.assertIn(expected, report["text"])
+            self.assertNotIn(IP, report["text"])
+            for line in report["reply_markup"]["inline_keyboard"]:
+                self.assertTrue(all(len(b.get("callback_data", "").encode()) <= 64 for b in line))
+        self.assertEqual(self.db.total_changes, changes)
+
+    def test_overview_filters_stale_and_partial_samples(self):
+        self.record(GOOD)
+        other = w.add(self.db, "Other", "8.8.4.4", 443)
+        w.record(self.db, other, START, {"DE": (1, 23.5)})
+        self.bot.action("focus", START+30)
+        text = self.tg.call_args.kwargs["text"]
+        self.assertIn("1/2", text)
+        self.assertNotIn("Test", text)
+        self.assertIn("Other", text)
+        self.bot.action("focus", START+1000)
+        self.assertIn("Test", self.tg.call_args.kwargs["text"])
+        self.assertIn("устарел", self.tg.call_args.kwargs["text"])
+
     def test_stats(self):
         self.record(BAD, {}, GOOD)
         self.assertIn("50.0%", w.summary(self.db, self.sid, START))
