@@ -63,6 +63,7 @@ class Telegram:
 def keyboard(rows):
     colors = {
         "add": "primary",
+        "history": "primary",
         "view": "primary",
         "now": "primary",
         "accept": "success",
@@ -171,7 +172,8 @@ class Bot:
             return f"⏳ Лимит Check-Host до {w.stamp(paused)} МСК"
         return ""
 
-    def overview(self):
+    def overview(self, focus=False, now=None):
+        now = time.time() if now is None else now
         rows = self.db.execute("SELECT * FROM servers ORDER BY id").fetchall()
         period = w.setting(self.db, "period", 5)
         lines = ["Мои серверы", f"Check-Host  ·  каждые {period} мин  ·  МСК"]
@@ -179,25 +181,36 @@ class Bot:
         if not rows:
             lines += ["", "Добавь свой сервер, чтобы увидеть задержку из России, Германии и Нидерландов.",
                       "", "Понадобятся только публичный IP и порт. Не отправляй VPN-ключи."]
+        healthy = 0
+        cutoff = w.setting(self.db, "check_host_v2")
         for row in rows:
             samples = w.latest(self.db, row)
             label = w.status(samples)
             if not row["last"]:
                 label = "⏳ Первая проверка в очереди"
-            elif (time.time() - row["last"] > period * 60 + 180
-                  or row["last"] < w.setting(self.db, "check_host_v2")):
+            elif now - row["last"] > period * 60 + 180 or row["last"] < cutoff:
                 label = "⚪ Результат устарел"
             icon, info = label.split(" ", 1)
+            if icon == "🟢":
+                healthy += 1
+                if focus:
+                    continue
             name = row["name"] + ("  🔕" if row["muted"] else "")
             when = w.stamp(row["last"]) if row["last"] else ""
             lines.extend(["", f"{icon}  {name}    {when}".rstrip(), info])
             controls.append([(f"{icon}  {name}  ›", f"view:{row['id']}")])
+        if rows:
+            lines.insert(1, f"Доступны из всех стран · {healthy}/{len(rows)}")
+            if focus and healthy == len(rows):
+                lines.extend(["", "Все серверы отвечают."])
+            controls.append([("Все серверы" if focus else f"Требуют внимания · {len(rows)-healthy}",
+                              "home" if focus else "focus")])
         if self.timing():
             lines.extend(["", self.timing()])
         if len(rows) < w.MAX_SERVERS:
             controls.append([("＋ Добавить сервер", "add")])
         controls += [[("Настройки", "settings"), ("Как это работает", "help")],
-                     [("↻ Обновить список", "home")]]
+                     [("↻ Обновить список", "focus" if focus else "home")]]
         self.screen("\n".join(lines), controls)
 
     def card(self, row, note=""):
@@ -228,7 +241,8 @@ class Bot:
             lines.append("\nСледующий отчёт · " + w.stamp(schedule["due"]) + " МСК")
         controls = [
             [("Проверить сейчас", f"now:{sid}"), ("↻ Обновить", f"view:{sid}")],
-            [("За 24 часа", f"day:{sid}"), ("График", f"chart:{sid}")],
+            [("Статистика", f"day:{sid}"), ("График", f"chart:{sid}")],
+            [("Журнал проверок", f"history:{sid}:all")],
             [(f"Отчёты · {interval}", f"reports:{sid}"),
              ("Тревоги · " + ("выкл" if row["muted"] else "вкл"), f"mute:{sid}")],
             [("Управление сервером", f"manage:{sid}")], HOME,
@@ -240,6 +254,33 @@ class Bot:
         if links:
             controls.insert(1, links)
         self.screen("\n".join(lines), controls)
+
+    def history(self, row, mode, cursor=0, newer=False):
+        sid = row["id"]
+        page, has_newer, has_older = w.history_page(self.db, sid, mode, cursor, newer)
+        modes = {"all": "Все", "fail": "Сбои", "gap": "Пропуски"}
+        lines = [f"{row['name']}  ·  Журнал", f"TCP {row['port']}  ·  МСК  ·  задержка в мс"]
+        for ts, samples in page:
+            details = []
+            for key, label in w.REGIONS.items():
+                ok, ms = samples.get(key, (None, None))
+                value = "—" if ok is None else "×" if not ok else f"{ms:g}" if ms is not None else "✓"
+                details.append(label.split()[0] + " " + value)
+            lines += ["", w.status(samples).split()[0] + "  " + w.stamp(ts), "    ".join(details)]
+        if not page:
+            lines += ["", "Подходящих проверок нет."]
+        lines += ["", "× две точки не ответили  ·  — нет подтверждения"]
+        buttons = [[(("✓ " if name == mode else "") + label, f"history:{sid}:{name}")
+                    for name, label in modes.items()]]
+        arrows = []
+        if page and has_newer:
+            arrows.append(("‹ Новее", f"history:{sid}:{mode}:new:{page[0][0]}"))
+        if page and has_older:
+            arrows.append(("Раньше ›", f"history:{sid}:{mode}:old:{page[-1][0]}"))
+        if arrows:
+            buttons.append(arrows)
+        buttons += [[("↻ К последним", f"history:{sid}:{mode}"), ("‹ К серверу", f"view:{sid}")]]
+        self.screen("\n".join(lines), buttons)
 
     def settings(self):
         minutes = w.setting(self.db, "period", 5)
@@ -363,6 +404,8 @@ class Bot:
             self.dialog = None
             return self.overview()
         self.dialog = None
+        if cmd in ("home", "focus"):
+            return self.overview(cmd == "focus", now)
         if cmd == "add":
             self.dialog = {"expires": now + 300, "nonce": secrets.token_hex(8)}
             return self.screen(
@@ -402,10 +445,22 @@ class Bot:
         if not row:
             return self.overview()
         back = [[("‹ " + row["name"], f"view:{sid}")]]
-        if cmd == "day":
-            return self.screen(row["name"] + "  ·  за 24 часа\n\n" +
-                               w.summary(self.db, sid, now - 86400) +
-                               "\n\nВ проценты входят только подтверждённые результаты.", back)
+        if cmd == "history":
+            if not re.fullmatch(r"history:[0-9]{1,18}:(all|fail|gap)(?::(old|new):[0-9]{1,18})?", data):
+                return self.card(row, "Откройте журнал заново.")
+            return self.history(row, args[1], int(args[3]) if len(args) == 4 else 0,
+                                len(args) == 4 and args[2] == "new")
+        if cmd in ("day", "stats"):
+            periods = {"1h": (3600, "час"), "1": (86400, "24 часа"),
+                       "7": (604800, "7 дней"), "30": (2592000, "30 дней")}
+            selected = args[1] if len(args) == 2 and args[1] in periods else "1"
+            seconds, label = periods[selected]
+            choices = [(("✓ " if key == selected else "") + value[1], f"stats:{sid}:{key}")
+                       for key, value in periods.items()]
+            return self.screen(row["name"] + "  ·  за " + label + "\n\n" +
+                               w.summary(self.db, sid, now - seconds) +
+                               "\n\nВ проценты входят только подтверждённые результаты.",
+                               [choices[:2], choices[2:], [("Журнал проверок", f"history:{sid}:all")], *back])
         if cmd == "manage":
             controls = [[("Изменить IP и порт", f"endpoint:{sid}")],
                         [("Переименовать", f"rename:{sid}")]]
