@@ -99,6 +99,65 @@ next_steps() {
   commands
 }
 
+# These actions never enter the installer or download dependencies.
+service_status() {
+  local unit=$1 state boot
+  state=$(systemctl is-active "$unit") || state=${state:-unknown}
+  boot=$(systemctl is-enabled "$unit") || boot=${boot:-unknown}
+  printf '  %-24s %s · автозапуск %s\n' "$unit" "$state" "$boot"
+  [[ $state == active ]]
+}
+
+service_menu() {
+  local unit=$1 choice action answer i
+  local -a projects=(AutoReward H1Reward SellBot FunPay VPN-Watch AI-Chat)
+  local -a units=(rust404promo h1reward shop-bot funpay-pulse vpn-watch ai-chat)
+  while true; do
+    printf '\n'
+    service_status "$unit" || :
+    printf '%s\n' '  1  Обновить статус    2  Журнал' \
+      '  3  Запустить          4  Остановить' \
+      '  5  Перезапустить      6  Выбрать службу' '  0  Выход'
+    printf '  Выбор › '
+    IFS= read -r choice || return 0
+    case "$choice" in
+      0) return 0 ;;
+      1) continue ;;
+      2) journalctl -u "$unit" -n 50 --no-pager || printf '  Журнал недоступен.\n'; continue ;;
+      3) action=start ;;
+      4) action=stop ;;
+      5) action=restart ;;
+      6)
+        for i in "${!units[@]}"; do
+          printf '  %d  %-12s ' "$((i+1))" "${projects[i]}"
+          service_status "${units[i]}.service" 2>/dev/null || :
+        done
+        printf '  Номер службы (0 — назад) › '
+        IFS= read -r choice || return 0
+        if [[ $choice =~ ^[1-6]$ ]]; then unit="${units[choice-1]}.service"; fi
+        continue ;;
+      *) printf '  Выберите пункт от 0 до 6.\n'; continue ;;
+    esac
+    printf '  %s · %s — введите «да» для подтверждения › ' "$unit" "$action"
+    IFS= read -r answer || return 0
+    [[ $answer == да ]] || continue
+    systemctl "$action" "$unit" || printf '  Действие не выполнено. Проверьте журнал.\n' >&2
+  done
+}
+
+case ${1:-} in
+  --menu|--status|--logs|--start|--stop|--restart)
+    [[ $# == 1 ]] || fail 'Используйте одну команду управления.'
+    unit_name=vpn-watch.service
+    case "$1" in
+      --status) service_status "$unit_name" ;;
+      --logs) journalctl -u "$unit_name" -n 50 --no-pager ;;
+      --menu) service_menu "$unit_name" ;;
+      *) systemctl "${1#--}" "$unit_name" ;;
+    esac
+    exit 0 ;;
+esac
+
 case "$#:${1:-}" in
   1:--preview)
     banner 'ПРЕДПРОСМОТР'
@@ -107,6 +166,9 @@ case "$#:${1:-}" in
     next_steps
     exit 0 ;;
   1:--help|1:-h)
+    printf '%s\n' '  sudo bash install.sh --menu  Управление службами VPS' \
+      '  --status  Состояние службы и автозапуск    --logs  Последние 50 строк журнала' \
+      '  --start   Запустить    --stop  Остановить    --restart  Перезапустить'
     printf '%s\n' 'VPN-Watch  /  Telegram × Check-Host' \
       '  sudo bash install.sh               Установка или обновление' \
       '  sudo bash install.sh --configure   Изменить токен и ID' \
@@ -182,7 +244,7 @@ ReadWritePaths=/var/lib/vpn-watch
 WantedBy=multi-user.target
 UNIT
 stage 4
-files=("$app/main.py" "$app/watch.py" "$conf" "$unit")
+files=("$app/install.sh" "$app/main.py" "$app/watch.py" "$conf" "$unit")
 for file in "${files[@]}"; do
   if [[ -f $file ]]; then cp -p "$file" "$temp/${file##*/}.old"; fi
 done
@@ -201,7 +263,7 @@ rollback() {
 }
 trap rollback ERR
 if (( active )); then systemctl stop vpn-watch; fi
-install -m 644 "$source_dir/main.py" "$source_dir/watch.py" "$app/"
+install -m 644 "$source_dir/install.sh" "$source_dir/main.py" "$source_dir/watch.py" "$app/"
 if [[ -f $temp/config ]]; then install -m 640 -g vpn-watch "$temp/config" "$conf"; fi
 install -m 644 "$temp/unit" "$unit"
 systemctl daemon-reload
